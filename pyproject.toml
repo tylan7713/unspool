@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unspool"
-version = "0.3.0"
+version = "0.3.1"
 description = "Unspool YouTube, Instagram, and local videos in parallel into frame-by-frame visuals, contact sheets, captions, audio, and clean Markdown for AI agents."
 readme = "README.md"
 license = { text = "MIT" }
