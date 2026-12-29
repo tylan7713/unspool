@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -547,6 +548,58 @@ def extract_audio(
     return out_path
 
 
+def compute_pacing_stats(
+    frames: list[dict],
+    total_duration: float,
+    start: float | None = None,
+    end: float | None = None,
+) -> dict | None:
+    """Compute shot durations, median/avg shot length, and cuts-per-minute from scene cuts."""
+    if not frames:
+        return None
+    clip_start = start or 0.0
+    clip_end = end if end is not None else total_duration
+    span = max(0.0, clip_end - clip_start)
+    if span <= 0:
+        span = max(0.0, frames[-1]["seconds"] - clip_start)
+
+    shots: list[dict] = []
+    for idx, frame in enumerate(frames):
+        s_start = frame["seconds"]
+        s_end = frames[idx + 1]["seconds"] if idx + 1 < len(frames) else max(clip_end, s_start)
+        dur = round(max(0.0, s_end - s_start), 2)
+        shots.append({
+            "index": idx + 1,
+            "frame_index": frame["index"],
+            "rel_path": frame["rel_path"],
+            "start_seconds": round(s_start, 2),
+            "end_seconds": round(s_end, 2),
+            "start_timestamp": frame["timestamp"],
+            "end_timestamp": format_time(s_end, include_ms=True),
+            "duration_seconds": dur,
+        })
+
+    durations = [s["duration_seconds"] for s in shots if s["duration_seconds"] > 0]
+    avg_dur = round(sum(durations) / len(durations), 2) if durations else 0.0
+    med_dur = round(statistics.median(durations), 2) if durations else 0.0
+    min_dur = round(min(durations), 2) if durations else 0.0
+    max_dur = round(max(durations), 2) if durations else 0.0
+    cuts = max(0, len(shots) - 1)
+    cpm = round((cuts / span) * 60.0, 1) if span > 0 else 0.0
+
+    return {
+        "shot_count": len(shots),
+        "cut_count": cuts,
+        "span_seconds": round(span, 2),
+        "avg_shot_seconds": avg_dur,
+        "median_shot_seconds": med_dur,
+        "min_shot_seconds": min_dur,
+        "max_shot_seconds": max_dur,
+        "cuts_per_minute": cpm,
+        "shots": shots,
+    }
+
+
 def align_spoken_text(frames: list[dict], cues: list[dict]) -> list[str]:
     if not cues or not frames:
         return ["" for _ in frames]
@@ -577,6 +630,8 @@ def write_training_markdown(
     contact_sheets: list[dict],
     audio_path: Path | None,
     mode: str,
+    preset: str = "tutorial",
+    pacing: dict | None = None,
 ) -> Path:
     title = metadata.get("title") or "Untitled Video"
     res = f"{metadata['width']}x{metadata['height']}" if metadata.get("width") and metadata.get("height") else "unknown"
@@ -585,6 +640,7 @@ def write_training_markdown(
     lines = [
         "---",
         f"title: {yaml_escape(title)}",
+        f"preset: {yaml_escape(preset)}",
         f"source_url: {yaml_escape(metadata.get('url'))}",
         f"platform: {yaml_escape(metadata.get('platform'))}",
         f"creator: {yaml_escape(metadata.get('uploader'))}",
@@ -596,20 +652,48 @@ def write_training_markdown(
         f"frame_count: {len(frames)}",
         f"contact_sheet_count: {len(contact_sheets)}",
         f"has_captions: {yaml_escape(bool(cues))}",
+    ]
+    if pacing:
+        lines.extend([
+            f"shot_count: {pacing['shot_count']}",
+            f"avg_shot_seconds: {pacing['avg_shot_seconds']}",
+            f"median_shot_seconds: {pacing['median_shot_seconds']}",
+            f"cuts_per_minute: {pacing['cuts_per_minute']}",
+        ])
+    lines.extend([
         "---",
         "",
         f"# {title}",
         "",
         "## Source Metadata",
         "",
+        f"- **Preset:** {preset}",
         f"- **Platform:** {metadata.get('platform') or 'local'}",
         f"- **Creator:** {metadata.get('uploader') or 'unknown'}",
         f"- **URL:** {metadata.get('url') or ''}",
         f"- **Duration:** {format_time(metadata.get('duration') or 0.0, include_ms=False)} ({metadata.get('duration')}s)",
         f"- **Resolution:** {res} @ {metadata.get('source_fps') or 'unknown'} fps",
-    ]
+    ])
     if tags:
         lines.append(f"- **Tags:** {', '.join(str(t) for t in tags[:20])}")
+
+    if pacing:
+        lines.extend([
+            "",
+            "## Pacing & Cut Rhythm (Auto-Measured)",
+            "",
+            f"- **Detected shots:** {pacing['shot_count']} ({pacing['cut_count']} cuts)",
+            f"- **Average shot length:** {pacing['avg_shot_seconds']}s (median {pacing['median_shot_seconds']}s; range {pacing['min_shot_seconds']}s–{pacing['max_shot_seconds']}s)",
+            f"- **Edit tempo:** {pacing['cuts_per_minute']} cuts/min",
+            "",
+            "| Shot | Time Range | Duration | Frame |",
+            "|---:|---|---:|---|",
+        ])
+        for shot in pacing["shots"]:
+            lines.append(
+                f"| {shot['index']} | `{shot['start_timestamp']}` – `{shot['end_timestamp']}` "
+                f"| {shot['duration_seconds']}s | `{shot['rel_path']}` |"
+            )
 
     description = (metadata.get("description") or "").strip()
     if description:
@@ -676,6 +760,7 @@ def make_run_dir(base_dir: Path, source: str) -> Path:
 def run_extract(
     source: str,
     out_dir: str = "./unspool-runs",
+    preset: str = "tutorial",
     mode: str = "fps",
     fps: float = 1.0,
     scene_threshold: float = 0.25,
@@ -783,6 +868,10 @@ def run_extract(
             ffmpeg_threads=ffmpeg_threads,
         )
 
+    pacing: dict | None = None
+    if mode == "scene" and frames:
+        pacing = compute_pacing_stats(frames, probe.get("duration") or 0.0, start, end)
+
     metadata = {
         "title": info.get("title") or video_path.stem,
         "uploader": info.get("uploader") or info.get("channel"),
@@ -795,11 +884,20 @@ def run_extract(
     }
 
     markdown_path = write_training_markdown(
-        run_dir / "video.md", metadata, cues, frames, contact_sheets, audio_path, mode
+        run_dir / "video.md",
+        metadata,
+        cues,
+        frames,
+        contact_sheets,
+        audio_path,
+        mode,
+        preset=preset,
+        pacing=pacing,
     )
 
     summary = {
         "ok": True,
+        "preset": preset,
         "source": source,
         "run_dir": str(run_dir),
         "markdown_path": str(markdown_path),
@@ -811,11 +909,15 @@ def run_extract(
         "contact_sheets": contact_sheets,
         "extraction_mode": mode,
         "frame_count": len(frames),
+        "pacing": {k: v for k, v in pacing.items() if k != "shots"} if pacing else None,
         "metadata": metadata,
     }
 
     summary_path = run_dir / "summary.json"
-    summary_path.write_text(json.dumps({**summary, "frames": frames}, indent=2) + "\n", encoding="utf-8")
+    summary_path.write_text(
+        json.dumps({**summary, "pacing": pacing, "frames": frames}, indent=2) + "\n",
+        encoding="utf-8",
+    )
     return {**summary, "summary_path": str(summary_path)}
 
 

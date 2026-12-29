@@ -58,10 +58,16 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         help="Parent directory for output runs (default: ./unspool-runs)",
     )
     parser.add_argument(
+        "--preset",
+        choices=("tutorial", "reference"),
+        default="tutorial",
+        help="Workflow preset: 'tutorial' (default) or 'reference' (defaults to --mode scene --contact-sheet + pacing stats for non-tutorial inspiration videos)",
+    )
+    parser.add_argument(
         "--mode",
         choices=("all", "fps", "scene", "keyframes"),
-        default="fps",
-        help="Frame mode: 'all' (every frame), 'fps' (fixed rate, default), 'scene' (visual cuts), or 'keyframes' (ultra-fast I-frames only)",
+        default=None,
+        help="Frame mode: 'all' (every frame), 'fps' (fixed rate), 'scene' (visual cuts + pacing stats), or 'keyframes' (ultra-fast I-frames)",
     )
     parser.add_argument("--fps", type=float, default=1.0, help="Frames/sec for --mode fps (default: 1.0)")
     parser.add_argument(
@@ -187,9 +193,12 @@ def cmd_prompt(_args: argparse.Namespace) -> int:
 
 def cmd_extract(args: argparse.Namespace) -> int:
     sources = _load_sources(args)
+    resolved_mode = args.mode if args.mode is not None else ("scene" if args.preset == "reference" else "fps")
+    resolved_contact_sheet = args.contact_sheet or (args.preset == "reference")
     common_kwargs = dict(
         out_dir=args.out_dir,
-        mode=args.mode,
+        preset=args.preset,
+        mode=resolved_mode,
         fps=args.fps,
         scene_threshold=args.scene_threshold,
         max_frames=args.max_frames,
@@ -200,7 +209,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         start=args.start,
         end=args.end,
         save_clip=args.save_clip,
-        contact_sheet=args.contact_sheet,
+        contact_sheet=resolved_contact_sheet,
         sheet_grid=args.sheet_grid,
         no_frames=args.no_frames,
         audio=args.audio,
@@ -235,6 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  unspool doctor\n"
             "  unspool init-agent\n"
             "  unspool \"https://www.instagram.com/reel/...\" --mode all\n"
+            "  unspool \"https://www.instagram.com/reel/...\" --preset reference\n"
             "  unspool \"<url1>\" \"<url2>\" \"<url3>\" --jobs 3 --mode keyframes --contact-sheet\n"
             "  unspool --from-file links.txt --jobs 4 --mode scene"
         ),
