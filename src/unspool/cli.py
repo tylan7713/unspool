@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import check_dependencies, parse_time, run_extract
+from .core import UnspoolError, check_dependencies, expand_playlist, is_url, parse_time, run_batch, run_extract
 from .skill_template import AGENT_PROMPT, SKILL_MD
 
 SUBCOMMANDS = {"extract", "doctor", "init-agent", "prompt"}
@@ -21,8 +21,37 @@ def _time_arg(value: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _grid_arg(value: str) -> tuple[int, int]:
+    parts = value.lower().split("x")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(f"Invalid grid {value!r} (expected COLSxROWS, e.g. 4x4)")
+    try:
+        cols, rows = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid grid {value!r}") from exc
+    if cols <= 0 or rows <= 0:
+        raise argparse.ArgumentTypeError("Grid dimensions must be positive.")
+    return cols, rows
+
+
 def add_extract_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("source", help="YouTube/Instagram URL or local video path")
+    parser.add_argument("sources", nargs="*", help="One or more YouTube/Instagram URLs or local video paths")
+    parser.add_argument(
+        "--from-file",
+        help="Read additional URLs/paths from a text file (one per line; blank lines and # comments ignored)",
+    )
+    parser.add_argument(
+        "--playlist",
+        action="store_true",
+        help="Expand YouTube playlist URLs into individual videos and process them in parallel",
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=3,
+        help="Max parallel videos when processing multiple sources (default: 3)",
+    )
     parser.add_argument(
         "--out-dir",
         default="./unspool-runs",
@@ -30,9 +59,9 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--mode",
-        choices=("all", "fps", "scene"),
+        choices=("all", "fps", "scene", "keyframes"),
         default="fps",
-        help="Frame mode: 'all' (every frame), 'fps' (fixed rate, default), or 'scene' (visual cuts)",
+        help="Frame mode: 'all' (every frame), 'fps' (fixed rate, default), 'scene' (visual cuts), or 'keyframes' (ultra-fast I-frames only)",
     )
     parser.add_argument("--fps", type=float, default=1.0, help="Frames/sec for --mode fps (default: 1.0)")
     parser.add_argument(
@@ -48,9 +77,37 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         default=1024,
         help="Output frame width in px; 0 keeps original resolution (default: 1024)",
     )
+    parser.add_argument(
+        "--max-height",
+        type=int,
+        default=720,
+        help="Max download height in px for fast H.264 downloads; 0 downloads full original resolution (default: 720)",
+    )
+    parser.add_argument(
+        "--video-only",
+        action="store_true",
+        help="Skip downloading audio track (faster when captions are already available)",
+    )
+    parser.add_argument(
+        "--concurrent-fragments",
+        type=int,
+        default=8,
+        help="Parallel fragment downloads per video for yt-dlp (default: 8)",
+    )
     parser.add_argument("--start", type=_time_arg, help="Start time (SS, MM:SS, or HH:MM:SS)")
     parser.add_argument("--end", type=_time_arg, help="End time (SS, MM:SS, or HH:MM:SS)")
     parser.add_argument("--save-clip", action="store_true", help="Also save a trimmed clip.mp4 when --start/--end are set")
+    parser.add_argument(
+        "--contact-sheet",
+        action="store_true",
+        help="Also generate tiled contact sheet JPEGs for fast AI visual skimming",
+    )
+    parser.add_argument(
+        "--sheet-grid",
+        type=_grid_arg,
+        default=(4, 4),
+        help="Contact sheet grid COLSxROWS (default: 4x4)",
+    )
     parser.add_argument("--no-frames", action="store_true", help="Skip frame extraction")
     parser.add_argument(
         "--audio",
@@ -63,6 +120,30 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         "--cookies-from-browser",
         help="Browser for yt-dlp cookies (chrome, safari, firefox, brave, edge)",
     )
+
+
+def _load_sources(args: argparse.Namespace) -> list[str]:
+    items = list(args.sources or [])
+    if args.from_file:
+        path = Path(args.from_file).expanduser().resolve()
+        if not path.is_file():
+            sys.exit(f"Error: --from-file not found: {path}")
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#"):
+                items.append(line)
+    if not items:
+        sys.exit("Error: Provide at least one video URL/path or --from-file.")
+
+    if args.playlist:
+        expanded: list[str] = []
+        for item in items:
+            if is_url(item):
+                expanded.extend(expand_playlist(item, args.cookies, args.cookies_from_browser))
+            else:
+                expanded.append(item)
+        items = expanded
+    return items
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -105,41 +186,57 @@ def cmd_prompt(_args: argparse.Namespace) -> int:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
-    result = run_extract(
-        source=args.source,
+    sources = _load_sources(args)
+    common_kwargs = dict(
         out_dir=args.out_dir,
         mode=args.mode,
         fps=args.fps,
         scene_threshold=args.scene_threshold,
         max_frames=args.max_frames,
         width=args.width,
+        max_height=args.max_height,
+        video_only=args.video_only,
+        concurrent_fragments=args.concurrent_fragments,
         start=args.start,
         end=args.end,
         save_clip=args.save_clip,
+        contact_sheet=args.contact_sheet,
+        sheet_grid=args.sheet_grid,
         no_frames=args.no_frames,
         audio=args.audio,
         sub_langs=args.sub_langs,
         cookies=args.cookies,
         cookies_from_browser=args.cookies_from_browser,
     )
-    print(json.dumps(result, indent=2))
-    return 0
+
+    if len(sources) == 1 and not args.playlist and not args.from_file:
+        try:
+            result = run_extract(source=sources[0], **common_kwargs)
+        except UnspoolError as exc:
+            sys.exit(f"Error: {exc}")
+        print(json.dumps(result, indent=2))
+        return 0
+
+    batch_result = run_batch(sources=sources, jobs=args.jobs, **common_kwargs)
+    print(json.dumps(batch_result, indent=2))
+    return 0 if batch_result["error_count"] == 0 else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="unspool",
         description=(
-            "Unspool YouTube, Instagram, and local videos via yt-dlp + ffmpeg into "
-            "frame-by-frame visuals, captions, audio, and clean training Markdown."
+            "Unspool YouTube, Instagram, and local videos in parallel via yt-dlp + ffmpeg into "
+            "frame-by-frame visuals, contact sheets, captions, audio, and clean training Markdown."
         ),
         epilog=(
-            "Shorthand: `unspool <URL> [extract options]` runs `extract` directly.\n"
+            "Shorthand: `unspool <URL1> [URL2 ...] [extract options]` runs `extract` directly.\n"
             "Examples:\n"
             "  unspool doctor\n"
             "  unspool init-agent\n"
             "  unspool \"https://www.instagram.com/reel/...\" --mode all\n"
-            "  unspool \"https://www.youtube.com/watch?v=...\" --mode fps --fps 1"
+            "  unspool \"<url1>\" \"<url2>\" \"<url3>\" --jobs 3 --mode keyframes --contact-sheet\n"
+            "  unspool --from-file links.txt --jobs 4 --mode scene"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -147,7 +244,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
-    p_extract = sub.add_parser("extract", help="Download a video and extract frames/audio/Markdown")
+    p_extract = sub.add_parser("extract", help="Download one or more videos and extract frames/audio/Markdown")
     add_extract_args(p_extract)
     p_extract.set_defaults(func=cmd_extract)
 
@@ -171,7 +268,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    if raw_args and not raw_args[0].startswith("-") and raw_args[0] not in SUBCOMMANDS:
+    # Route shorthand invocations (`unspool <url> ...` or `unspool --from-file ...`) to `extract`
+    if raw_args and raw_args[0] not in SUBCOMMANDS and raw_args[0] not in ("-h", "--help", "-V", "--version"):
         raw_args = ["extract", *raw_args]
 
     parser = build_parser()

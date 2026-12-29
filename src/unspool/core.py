@@ -1,18 +1,24 @@
-"""Core yt-dlp + ffmpeg extraction and Markdown generation."""
+"""Core yt-dlp + ffmpeg extraction, parallel batching, contact sheets, and Markdown generation."""
 
 from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
+
+
+class UnspoolError(RuntimeError):
+    """Raised when a single video extraction fails."""
 
 
 def ensure_path() -> None:
@@ -83,7 +89,7 @@ def require_binary(name: str) -> str:
     path = shutil.which(name)
     if not path:
         hints = install_hints([name])
-        sys.exit(f"Error: '{name}' not found on PATH. Install it with: {hints.get('recommended')}")
+        raise UnspoolError(f"'{name}' not found on PATH. Install it with: {hints.get('recommended')}")
     return path
 
 
@@ -133,8 +139,27 @@ def run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         err = (result.stderr or result.stdout or "").strip()
-        sys.exit(f"Command failed ({result.returncode}): {' '.join(cmd[:4])}\n{err}")
+        raise UnspoolError(f"Command failed ({result.returncode}): {' '.join(cmd[:4])}\n{err}")
     return result
+
+
+def expand_playlist(
+    url: str,
+    cookies: str | None = None,
+    cookies_from_browser: str | None = None,
+) -> list[str]:
+    yt_dlp = require_binary("yt-dlp")
+    cmd = [yt_dlp, "--flat-playlist", "--print", "webpage_url"]
+    if cookies and cookies_from_browser:
+        raise UnspoolError("Use either --cookies or --cookies-from-browser, not both.")
+    if cookies:
+        cmd.extend(["--cookies", str(Path(cookies).expanduser().resolve())])
+    elif cookies_from_browser:
+        cmd.extend(["--cookies-from-browser", cookies_from_browser])
+    cmd.extend(["--", url])
+    proc = run_cmd(cmd)
+    urls = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return urls or [url]
 
 
 def download_video(
@@ -142,13 +167,33 @@ def download_video(
     url: str,
     run_dir: Path,
     sub_langs: str,
+    max_height: int,
+    video_only: bool,
+    concurrent_fragments: int,
     cookies: str | None,
     cookies_from_browser: str | None,
 ) -> tuple[Path, dict, Path | None]:
     prefix = str(run_dir).replace("%", "%%")
+    if max_height > 0:
+        if video_only:
+            fmt = f"bv*[height<={max_height}][ext=mp4]/bv*[height<={max_height}]/b[height<={max_height}]/bv*/b"
+        else:
+            fmt = (
+                f"bv*[height<={max_height}][ext=mp4]+ba[ext=m4a]/"
+                f"b[height<={max_height}][ext=mp4]/"
+                f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b"
+            )
+    else:
+        if video_only:
+            fmt = "bv*[ext=mp4]/bv*/b"
+        else:
+            fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+
     cmd = [
         yt_dlp,
         "--no-playlist",
+        "--concurrent-fragments",
+        str(max(1, concurrent_fragments)),
         "--write-info-json",
         "--write-subs",
         "--write-auto-subs",
@@ -156,15 +201,18 @@ def download_video(
         sub_langs,
         "--convert-subs",
         "vtt",
+        # Prefer fast-decoding H.264 over AV1/VP9 so ffmpeg decodes 5-10x faster
+        "-S",
+        "vcodec:h264,ext:mp4",
         "-f",
-        "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b",
+        fmt,
         "--merge-output-format",
         "mp4",
         "-o",
         f"{prefix}/video.%(ext)s",
     ]
     if cookies and cookies_from_browser:
-        sys.exit("Error: Use either --cookies or --cookies-from-browser, not both.")
+        raise UnspoolError("Use either --cookies or --cookies-from-browser, not both.")
     if cookies:
         cmd.extend(["--cookies", str(Path(cookies).expanduser().resolve())])
     elif cookies_from_browser:
@@ -178,7 +226,7 @@ def download_video(
         media_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
         mp4_candidates = sorted(p for p in run_dir.iterdir() if p.suffix.lower() in media_exts)
     if not mp4_candidates:
-        sys.exit(f"Error: yt-dlp finished but no video file was found in {run_dir}")
+        raise UnspoolError(f"yt-dlp finished but no video file was found in {run_dir}")
     video_path = mp4_candidates[0]
 
     info = {}
@@ -315,15 +363,22 @@ def write_transcript(cues: list[dict], out_path: Path, start: float | None, end:
     return filtered
 
 
-def trim_clip(ffmpeg: str, video_path: Path, out_path: Path, start: float | None, end: float | None) -> Path:
-    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+def trim_clip(
+    ffmpeg: str,
+    video_path: Path,
+    out_path: Path,
+    start: float | None,
+    end: float | None,
+    ffmpeg_threads: int = 0,
+) -> Path:
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", str(ffmpeg_threads)]
     if start is not None:
         cmd.extend(["-ss", f"{start:.3f}"])
     cmd.extend(["-i", str(video_path)])
     if end is not None:
         clip_dur = end - (start or 0.0)
         if clip_dur <= 0:
-            sys.exit("Error: --end must be greater than --start.")
+            raise UnspoolError("--end must be greater than --start.")
         cmd.extend(["-t", f"{clip_dur:.3f}"])
     cmd.extend([
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
@@ -339,46 +394,82 @@ def extract_frames(
     video_path: Path,
     frames_dir: Path,
     mode: str,
+    video_codec: str | None,
     start: float | None,
     end: float | None,
     fps: float,
     scene_threshold: float,
     max_frames: int,
     width: int,
+    ffmpeg_threads: int = 0,
 ) -> list[dict]:
     frames_dir.mkdir(parents=True, exist_ok=True)
     clip_start = start or 0.0
 
     filters: list[str] = []
     fps_mode = "passthrough"
+    skip_nokey = False
+
     if mode == "fps":
         filters.append(f"fps={fps:.6f}")
+        if width > 0:
+            filters.append(f"scale={width}:-2:flags=fast_bilinear")
         fps_mode = "vfr"
     elif mode == "scene":
+        # Scale BEFORE scene detection so gt(scene) doesn't scan 4K pixels unnecessarily
+        if width > 0:
+            filters.append(f"scale={width}:-2:flags=fast_bilinear")
         filters.append(f"select='eq(n,0)+gt(scene,{scene_threshold:.4f})'")
         fps_mode = "vfr"
+    elif mode == "keyframes":
+        skip_nokey = True
+        if width > 0:
+            filters.append(f"scale={width}:-2:flags=fast_bilinear")
+        fps_mode = "passthrough"
     elif mode == "all":
+        if width > 0:
+            filters.append(f"scale={width}:-2:flags=fast_bilinear")
         fps_mode = "passthrough"
     else:
-        sys.exit(f"Error: Unknown mode {mode!r}")
+        raise UnspoolError(f"Unknown mode {mode!r}")
 
-    if width > 0:
-        filters.append(f"scale={width}:-2:flags=lanczos")
     filters.append("showinfo")
 
-    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "info"]
-    if start is not None:
-        cmd.extend(["-ss", f"{start:.3f}"])
-    cmd.extend(["-i", str(video_path)])
-    if end is not None:
-        cmd.extend(["-t", f"{end - clip_start:.3f}"])
+    def build_cmd(use_hwaccel: bool) -> list[str]:
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "info", "-threads", str(ffmpeg_threads)]
+        if use_hwaccel:
+            cmd.extend(["-hwaccel", "videotoolbox"])
+        if skip_nokey:
+            cmd.extend(["-skip_frame", "nokey"])
+        if start is not None:
+            cmd.extend(["-ss", f"{start:.3f}"])
+        cmd.extend(["-i", str(video_path)])
+        if end is not None:
+            cmd.extend(["-t", f"{end - clip_start:.3f}"])
+        cmd.extend(["-vf", ",".join(filters), "-fps_mode", fps_mode, "-q:v", "2"])
+        if max_frames > 0:
+            cmd.extend(["-frames:v", str(max_frames)])
+        cmd.append(str(frames_dir / "frame_%05d.jpg"))
+        return cmd
 
-    cmd.extend(["-vf", ",".join(filters), "-fps_mode", fps_mode, "-q:v", "2"])
-    if max_frames > 0:
-        cmd.extend(["-frames:v", str(max_frames)])
-    cmd.append(str(frames_dir / "frame_%05d.jpg"))
+    # VideoToolbox accelerates full-stream H.264/HEVC decode on macOS;
+    # for keyframes mode, pure CPU with -skip_frame nokey is faster and avoids GPU copy overhead.
+    try_hw = (
+        platform.system() == "Darwin"
+        and not skip_nokey
+        and mode in ("all", "fps")
+        and (video_codec or "").lower() in ("h264", "hevc")
+    )
 
-    proc = run_cmd(cmd)
+    if try_hw:
+        proc = subprocess.run(build_cmd(True), capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            for stale in frames_dir.glob("frame_*.jpg"):
+                stale.unlink(missing_ok=True)
+            proc = run_cmd(build_cmd(False))
+    else:
+        proc = run_cmd(build_cmd(False))
+
     pts_re = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
     pts_times = [float(m.group(1)) for m in pts_re.finditer(proc.stderr)]
 
@@ -397,14 +488,66 @@ def extract_frames(
     return frames
 
 
+def build_contact_sheets(
+    ffmpeg: str,
+    frames_dir: Path,
+    sheets_dir: Path,
+    frames: list[dict],
+    cols: int = 4,
+    rows: int = 4,
+    tile_width: int = 360,
+    ffmpeg_threads: int = 0,
+) -> list[dict]:
+    if not frames:
+        return []
+    sheets_dir.mkdir(parents=True, exist_ok=True)
+    per_sheet = cols * rows
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        str(ffmpeg_threads),
+        "-i",
+        str(frames_dir / "frame_%05d.jpg"),
+        "-vf",
+        f"scale={tile_width}:-2:flags=fast_bilinear,tile={cols}x{rows}:padding=4:margin=4:color=black",
+        "-q:v",
+        "3",
+        str(sheets_dir / "sheet_%03d.jpg"),
+    ]
+    run_cmd(cmd)
+    sheet_files = sorted(sheets_dir.glob("sheet_*.jpg"))
+    sheets: list[dict] = []
+    for idx, sheet_path in enumerate(sheet_files):
+        start_idx = idx * per_sheet
+        chunk = frames[start_idx : start_idx + per_sheet]
+        if not chunk:
+            continue
+        sheets.append({
+            "index": idx + 1,
+            "path": str(sheet_path),
+            "rel_path": f"contact_sheets/{sheet_path.name}",
+            "start_frame": chunk[0]["index"],
+            "end_frame": chunk[-1]["index"],
+            "start_timestamp": chunk[0]["timestamp"],
+            "end_timestamp": chunk[-1]["timestamp"],
+            "layout": f"{cols}x{rows}",
+        })
+    return sheets
+
+
 def extract_audio(
     ffmpeg: str,
     video_path: Path,
     out_path: Path,
     start: float | None,
     end: float | None,
+    ffmpeg_threads: int = 0,
 ) -> Path:
-    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", str(ffmpeg_threads)]
     if start is not None:
         cmd.extend(["-ss", f"{start:.3f}"])
     cmd.extend(["-i", str(video_path)])
@@ -442,6 +585,7 @@ def write_training_markdown(
     metadata: dict,
     cues: list[dict],
     frames: list[dict],
+    contact_sheets: list[dict],
     audio_path: Path | None,
     mode: str,
 ) -> Path:
@@ -461,6 +605,7 @@ def write_training_markdown(
         f"source_fps: {yaml_escape(metadata.get('source_fps'))}",
         f"extraction_mode: {yaml_escape(mode)}",
         f"frame_count: {len(frames)}",
+        f"contact_sheet_count: {len(contact_sheets)}",
         f"has_captions: {yaml_escape(bool(cues))}",
         "---",
         "",
@@ -492,6 +637,17 @@ def write_training_markdown(
     else:
         lines.append("_No captions or audio track found._")
 
+    if contact_sheets:
+        lines.extend(["", "## Contact Sheets (Quick Visual Overview)", ""])
+        for sheet in contact_sheets:
+            lines.append(
+                f"### Sheet {sheet['index']:03d} — Frames `{sheet['start_frame']:05d}`–`{sheet['end_frame']:05d}` "
+                f"(`{sheet['start_timestamp']}` to `{sheet['end_timestamp']}`)"
+            )
+            lines.append("")
+            lines.append(f"![Sheet {sheet['index']:03d}]({sheet['rel_path']})")
+            lines.append("")
+
     lines.extend(["", "## Frame-by-Frame Timeline", ""])
     if frames:
         spoken_per_frame = align_spoken_text(frames, cues)
@@ -517,13 +673,15 @@ def make_run_dir(base_dir: Path, source: str) -> Path:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug_src = urlparse(source).path if is_url(source) else Path(source).stem
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", slug_src).strip("_")[:32] or "video"
-    candidate = (base_dir / f"{stamp}_{slug}").resolve()
-    suffix = 1
-    while candidate.exists():
-        suffix += 1
-        candidate = (base_dir / f"{stamp}_{slug}_{suffix}").resolve()
-    candidate.mkdir(parents=True, exist_ok=False)
-    return candidate
+    suffix = 0
+    while True:
+        name = f"{stamp}_{slug}" if suffix == 0 else f"{stamp}_{slug}_{suffix + 1}"
+        candidate = (base_dir / name).resolve()
+        try:
+            candidate.mkdir(parents=True, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            suffix += 1
 
 
 def run_extract(
@@ -534,23 +692,31 @@ def run_extract(
     scene_threshold: float = 0.25,
     max_frames: int = 0,
     width: int = 1024,
+    max_height: int = 720,
+    video_only: bool = False,
+    concurrent_fragments: int = 8,
     start: float | None = None,
     end: float | None = None,
     save_clip: bool = False,
+    contact_sheet: bool = False,
+    sheet_grid: tuple[int, int] = (4, 4),
     no_frames: bool = False,
     audio: bool = False,
     sub_langs: str = "en.*,en",
     cookies: str | None = None,
     cookies_from_browser: str | None = None,
+    ffmpeg_threads: int = 0,
 ) -> dict:
     if fps <= 0:
-        sys.exit("Error: --fps must be > 0.")
+        raise UnspoolError("--fps must be > 0.")
     if width < 0:
-        sys.exit("Error: --width must be >= 0.")
+        raise UnspoolError("--width must be >= 0.")
+    if max_height < 0:
+        raise UnspoolError("--max-height must be >= 0.")
     if not 0.0 < scene_threshold < 1.0:
-        sys.exit("Error: --scene-threshold must be between 0 and 1.")
+        raise UnspoolError("--scene-threshold must be between 0 and 1.")
     if start is not None and end is not None and end <= start:
-        sys.exit("Error: --end must be greater than --start.")
+        raise UnspoolError("--end must be greater than --start.")
 
     ffmpeg = require_binary("ffmpeg")
     ffprobe = require_binary("ffprobe")
@@ -561,18 +727,26 @@ def run_extract(
     if is_url(source):
         yt_dlp = require_binary("yt-dlp")
         video_path, info, vtt_path = download_video(
-            yt_dlp, source, run_dir, sub_langs, cookies, cookies_from_browser
+            yt_dlp,
+            source,
+            run_dir,
+            sub_langs,
+            max_height,
+            video_only,
+            concurrent_fragments,
+            cookies,
+            cookies_from_browser,
         )
     else:
         video_path = Path(source).expanduser().resolve()
         if not video_path.is_file():
-            sys.exit(f"Error: Local file not found: {video_path}")
+            raise UnspoolError(f"Local file not found: {video_path}")
 
     probe = probe_video(ffprobe, video_path)
 
     clip_path: Path | None = None
     if save_clip and (start is not None or end is not None):
-        clip_path = trim_clip(ffmpeg, video_path, run_dir / "clip.mp4", start, end)
+        clip_path = trim_clip(ffmpeg, video_path, run_dir / "clip.mp4", start, end, ffmpeg_threads)
 
     cues: list[dict] = []
     transcript_path: Path | None = None
@@ -583,7 +757,7 @@ def run_extract(
 
     audio_path: Path | None = None
     if (audio or not cues) and probe.get("audio_codec"):
-        audio_path = extract_audio(ffmpeg, video_path, run_dir / "audio.mp3", start, end)
+        audio_path = extract_audio(ffmpeg, video_path, run_dir / "audio.mp3", start, end, ffmpeg_threads)
 
     frames: list[dict] = []
     if not no_frames:
@@ -592,12 +766,27 @@ def run_extract(
             video_path,
             run_dir / "frames",
             mode,
+            probe.get("video_codec"),
             start,
             end,
             fps,
             scene_threshold,
             max_frames,
             width,
+            ffmpeg_threads,
+        )
+
+    contact_sheets: list[dict] = []
+    if contact_sheet and frames:
+        cols, rows = sheet_grid
+        contact_sheets = build_contact_sheets(
+            ffmpeg,
+            run_dir / "frames",
+            run_dir / "contact_sheets",
+            frames,
+            cols=cols,
+            rows=rows,
+            ffmpeg_threads=ffmpeg_threads,
         )
 
     metadata = {
@@ -612,10 +801,12 @@ def run_extract(
     }
 
     markdown_path = write_training_markdown(
-        run_dir / "video.md", metadata, cues, frames, audio_path, mode
+        run_dir / "video.md", metadata, cues, frames, contact_sheets, audio_path, mode
     )
 
     summary = {
+        "ok": True,
+        "source": source,
         "run_dir": str(run_dir),
         "markdown_path": str(markdown_path),
         "video_path": str(video_path),
@@ -623,6 +814,7 @@ def run_extract(
         "audio_path": str(audio_path) if audio_path else None,
         "transcript_path": str(transcript_path) if transcript_path else None,
         "frames_dir": str(run_dir / "frames") if frames else None,
+        "contact_sheets": contact_sheets,
         "extraction_mode": mode,
         "frame_count": len(frames),
         "metadata": metadata,
@@ -631,3 +823,41 @@ def run_extract(
     summary_path = run_dir / "summary.json"
     summary_path.write_text(json.dumps({**summary, "frames": frames}, indent=2) + "\n", encoding="utf-8")
     return {**summary, "summary_path": str(summary_path)}
+
+
+def run_batch(sources: list[str], jobs: int = 3, **extract_kwargs) -> dict:
+    """Process multiple sources concurrently with isolated per-video error handling."""
+    workers = max(1, min(jobs, len(sources)))
+    cpu_count = os.cpu_count() or 4
+    per_job_threads = max(1, math.floor(cpu_count / workers)) if workers > 1 else 0
+    extract_kwargs["ffmpeg_threads"] = per_job_threads
+
+    ordered_results: list[dict | None] = [None] * len(sources)
+
+    def worker(idx: int, src: str) -> tuple[int, dict]:
+        try:
+            return idx, run_extract(source=src, **extract_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            return idx, {"ok": False, "source": src, "error": str(exc)}
+
+    if workers == 1:
+        for i, src in enumerate(sources):
+            _, res = worker(i, src)
+            ordered_results[i] = res
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(worker, i, src) for i, src in enumerate(sources)]
+            for fut in as_completed(futures):
+                idx, res = fut.result()
+                ordered_results[idx] = res
+
+    results = [r for r in ordered_results if r is not None]
+    ok_count = sum(1 for r in results if r.get("ok"))
+    return {
+        "batch": True,
+        "total": len(results),
+        "ok_count": ok_count,
+        "error_count": len(results) - ok_count,
+        "jobs": workers,
+        "results": results,
+    }
