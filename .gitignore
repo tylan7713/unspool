@@ -1,0 +1,14 @@
+# Local runs and generated video/frame outputs
+runs/
+unspool-runs/
+
+# Python build/cache artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# macOS metadata
+.DS_Store
