@@ -174,20 +174,10 @@ def download_video(
     cookies_from_browser: str | None,
 ) -> tuple[Path, dict, Path | None]:
     prefix = str(run_dir).replace("%", "%%")
-    if max_height > 0:
-        if video_only:
-            fmt = f"bv*[height<={max_height}][ext=mp4]/bv*[height<={max_height}]/b[height<={max_height}]/bv*/b"
-        else:
-            fmt = (
-                f"bv*[height<={max_height}][ext=mp4]+ba[ext=m4a]/"
-                f"b[height<={max_height}][ext=mp4]/"
-                f"bv*[height<={max_height}]+ba/b[height<={max_height}]/bv*+ba/b"
-            )
-    else:
-        if video_only:
-            fmt = "bv*[ext=mp4]/bv*/b"
-        else:
-            fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+    fmt = "bv*/b" if video_only else "bv*+ba/b"
+    # yt-dlp `res:` measures the shorter edge min(width, height), so res:720 picks
+    # 1280x720 on landscape YouTube AND 720x1280 on vertical Instagram Reels/Shorts.
+    sort_spec = f"res:{max_height},vcodec:h264,ext:mp4" if max_height > 0 else "vcodec:h264,ext:mp4"
 
     cmd = [
         yt_dlp,
@@ -201,9 +191,8 @@ def download_video(
         sub_langs,
         "--convert-subs",
         "vtt",
-        # Prefer fast-decoding H.264 over AV1/VP9 so ffmpeg decodes 5-10x faster
         "-S",
-        "vcodec:h264,ext:mp4",
+        sort_spec,
         "-f",
         fmt,
         "--merge-output-format",
@@ -724,23 +713,28 @@ def run_extract(
 
     info: dict = {}
     vtt_path: Path | None = None
-    if is_url(source):
-        yt_dlp = require_binary("yt-dlp")
-        video_path, info, vtt_path = download_video(
-            yt_dlp,
-            source,
-            run_dir,
-            sub_langs,
-            max_height,
-            video_only,
-            concurrent_fragments,
-            cookies,
-            cookies_from_browser,
-        )
-    else:
-        video_path = Path(source).expanduser().resolve()
-        if not video_path.is_file():
-            raise UnspoolError(f"Local file not found: {video_path}")
+    try:
+        if is_url(source):
+            yt_dlp = require_binary("yt-dlp")
+            video_path, info, vtt_path = download_video(
+                yt_dlp,
+                source,
+                run_dir,
+                sub_langs,
+                max_height,
+                video_only,
+                concurrent_fragments,
+                cookies,
+                cookies_from_browser,
+            )
+        else:
+            video_path = Path(source).expanduser().resolve()
+            if not video_path.is_file():
+                raise UnspoolError(f"Local file not found: {video_path}")
+    except Exception:
+        if run_dir.exists() and not any(run_dir.iterdir()):
+            run_dir.rmdir()
+        raise
 
     probe = probe_video(ffprobe, video_path)
 

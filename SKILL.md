@@ -8,7 +8,7 @@ description: >-
   Markdown ready for AI training, RAG, or documentation.
 license: MIT
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
 ---
 
 # unspool

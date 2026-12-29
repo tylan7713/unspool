@@ -81,7 +81,7 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         "--max-height",
         type=int,
         default=720,
-        help="Max download height in px for fast H.264 downloads; 0 downloads full original resolution (default: 720)",
+        help="Max short-edge resolution in px (720 = 1280x720 landscape or 720x1280 vertical Reels); 0 = full original (default: 720)",
     )
     parser.add_argument(
         "--video-only",
