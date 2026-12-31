@@ -19,8 +19,9 @@ from .core import (
     run_extract,
 )
 from .skill_template import AGENT_PROMPT, SKILL_MD
+from .updater import maybe_print_update_notice, run_update
 
-SUBCOMMANDS = {"extract", "clean", "doctor", "init-agent", "prompt"}
+SUBCOMMANDS = {"extract", "clean", "update", "doctor", "init-agent", "prompt"}
 
 
 def _time_arg(value: str) -> float:
@@ -256,6 +257,10 @@ def cmd_prompt(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_update(args: argparse.Namespace) -> int:
+    return run_update(check_only=args.check, repo_url=args.repo)
+
+
 def cmd_extract(args: argparse.Namespace) -> int:
     sources = _load_sources(args)
     resolved_mode = args.mode if args.mode is not None else ("scene" if args.preset == "reference" else "fps")
@@ -314,7 +319,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  unspool \"https://www.instagram.com/reel/...\" --preset reference\n"
             "  unspool \"<url>\" --mode fps --fps 1 --dedup --contact-sheet\n"
             "  unspool \"<run_dir>/video.mp4\" --timestamps 0:12,0:34.5,1:08 --width 0\n"
-            "  unspool clean --all"
+            "  unspool clean --all\n"
+            "  unspool update"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -352,6 +358,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_prompt = sub.add_parser("prompt", help="Print a copy-pasteable instruction block for any AI agent")
     p_prompt.set_defaults(func=cmd_prompt)
 
+    p_update = sub.add_parser("update", help="Upgrade unspool from GitHub and refresh installed AI agent skills")
+    p_update.add_argument("--check", action="store_true", help="Check if a newer release exists without installing")
+    p_update.add_argument("--repo", help="Override GitHub repository URL")
+    p_update.set_defaults(func=cmd_update)
+
     return parser
 
 
@@ -365,4 +376,7 @@ def main(argv: list[str] | None = None) -> None:
     if not hasattr(args, "func"):
         parser.print_help()
         sys.exit(0)
-    sys.exit(args.func(args))
+    code = args.func(args)
+    if args.command != "update":
+        maybe_print_update_notice()
+    sys.exit(code)

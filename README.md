@@ -67,14 +67,20 @@ unspool --from-file links.txt --jobs 4 --mode fps --fps 1 --dedup --contact-shee
 unspool "https://www.youtube.com/playlist?list=..." --playlist --jobs 3 --mode keyframes
 ```
 
-### Clean Up Raw Media Safely
+### Clean Up & Update
 ```bash
 # Delete raw .mp4, audio.mp3, frames/, and contact_sheets/ while keeping
 # training.md, reference.md, and hero_frames/ intact
 unspool clean "<run_dir>"
 unspool clean --all --out-dir ./unspool-runs
 unspool clean --all --dry-run
+
+# Check for or install the latest release (also refreshes AI agent skills)
+unspool update --check
+unspool update
 ```
+
+*(Set `UNSPOOL_NO_UPDATE_CHECK=1` to silence the once-a-day stderr update notice.)*
 
 ## Built-In Features
 - **Timestamped Contact Sheets (`--contact-sheet`):** Pure-stdlib `#NNNN MM:SS` badges stamped directly onto every tile (works on every `ffmpeg` build, even without `drawtext`).
