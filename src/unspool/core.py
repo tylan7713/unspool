@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+from .badges import stamp_contact_sheet
+
 
 class UnspoolError(RuntimeError):
     """Raised when a single video extraction fails."""
@@ -61,6 +63,13 @@ def install_hints(missing: list[str]) -> dict[str, str]:
     return {"recommended": hints["linux_apt"], **hints}
 
 
+def detect_transcribers() -> dict[str, str]:
+    """Return available local speech-to-text binaries without requiring any."""
+    ensure_path()
+    candidates = ("mlx_whisper", "whisper", "whisper-cli")
+    return {name: path for name in candidates if (path := shutil.which(name))}
+
+
 def check_dependencies() -> dict:
     ensure_path()
     bins = {
@@ -81,6 +90,7 @@ def check_dependencies() -> dict:
         "os": platform.system(),
         "found": found,
         "missing": missing,
+        "optional_transcribers": detect_transcribers(),
         "install_hints": install_hints(missing),
     }
 
@@ -391,6 +401,7 @@ def extract_frames(
     scene_threshold: float,
     max_frames: int,
     width: int,
+    dedup: bool = False,
     ffmpeg_threads: int = 0,
 ) -> list[dict]:
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -422,6 +433,10 @@ def extract_frames(
         fps_mode = "passthrough"
     else:
         raise UnspoolError(f"Unknown mode {mode!r}")
+
+    if dedup:
+        filters.append("mpdecimate=hi=768:lo=320:frac=0.33")
+        fps_mode = "vfr"
 
     filters.append("showinfo")
 
@@ -478,14 +493,58 @@ def extract_frames(
     return frames
 
 
+def extract_timestamps(
+    ffmpeg: str,
+    video_path: Path,
+    frames_dir: Path,
+    timestamps: list[float],
+    width: int,
+    ffmpeg_threads: int = 0,
+) -> list[dict]:
+    """Fast-seek extraction of exact user-specified timestamps (<1s even on long videos)."""
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    frames: list[dict] = []
+    for idx, ts in enumerate(timestamps, start=1):
+        out_path = frames_dir / f"frame_{idx:05d}.jpg"
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            str(ffmpeg_threads),
+            "-ss",
+            f"{ts:.3f}",
+            "-i",
+            str(video_path),
+        ]
+        if width > 0:
+            cmd.extend(["-vf", f"scale={width}:-2:flags=lanczos"])
+        cmd.extend(["-frames:v", "1", "-q:v", "2", str(out_path)])
+        run_cmd(cmd)
+        if out_path.is_file():
+            abs_time = round(ts, 3)
+            frames.append({
+                "index": len(frames) + 1,
+                "path": str(out_path),
+                "rel_path": f"frames/{out_path.name}",
+                "seconds": abs_time,
+                "timestamp": format_time(abs_time, include_ms=True),
+            })
+    return frames
+
+
 def build_contact_sheets(
     ffmpeg: str,
+    ffprobe: str,
     frames_dir: Path,
     sheets_dir: Path,
     frames: list[dict],
     cols: int = 4,
     rows: int = 4,
     tile_width: int = 360,
+    stamp_badges: bool = True,
     ffmpeg_threads: int = 0,
 ) -> list[dict]:
     if not frames:
@@ -516,6 +575,13 @@ def build_contact_sheets(
         chunk = frames[start_idx : start_idx + per_sheet]
         if not chunk:
             continue
+        stamped = False
+        if stamp_badges:
+            labels = [
+                f"#{f['index']:04d} {format_time(f['seconds'], include_ms=False)}"
+                for f in chunk
+            ]
+            stamped = stamp_contact_sheet(ffmpeg, ffprobe, sheet_path, labels, cols=cols, rows=rows)
         sheets.append({
             "index": idx + 1,
             "path": str(sheet_path),
@@ -525,8 +591,190 @@ def build_contact_sheets(
             "start_timestamp": chunk[0]["timestamp"],
             "end_timestamp": chunk[-1]["timestamp"],
             "layout": f"{cols}x{rows}",
+            "stamped": stamped,
         })
     return sheets
+
+
+def _find_whisper_cpp_model() -> Path | None:
+    env_model = os.environ.get("UNSPOOL_WHISPER_MODEL")
+    if env_model:
+        p = Path(env_model).expanduser().resolve()
+        if p.is_file():
+            return p
+    search_dirs = [
+        Path.home() / ".cache" / "whisper-cpp",
+        Path.home() / ".cache" / "whisper",
+        Path.home() / ".local" / "share" / "whisper-cpp",
+        Path("/opt/homebrew/share/whisper-cpp"),
+        Path("/usr/local/share/whisper-cpp"),
+    ]
+    for directory in search_dirs:
+        if directory.is_dir():
+            matches = sorted(directory.glob("ggml-*.bin"))
+            if matches:
+                return matches[0]
+    return None
+
+
+def transcribe_audio_local(
+    audio_path: Path,
+    run_dir: Path,
+    backend: str = "auto",
+) -> tuple[Path | None, str | None, str | None]:
+    """Run an installed local Whisper binary if available. Returns (vtt_path, used_backend, note)."""
+    available = detect_transcribers()
+    if backend == "off":
+        return None, None, None
+    if backend == "auto":
+        if not available:
+            return (
+                None,
+                None,
+                "No local Whisper binary found (checked mlx_whisper, whisper, whisper-cli). "
+                "Install one (e.g. `brew install whisper-cpp` or `uv tool install mlx-whisper`) or inspect audio.mp3 directly.",
+            )
+        chosen = next(iter(available))
+    else:
+        if backend not in available:
+            return None, None, f"Requested local transcriber '{backend}' was not found on PATH."
+        chosen = backend
+
+    exe = available[chosen]
+    out_dir = run_dir / "_asr"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if chosen == "mlx_whisper":
+            cmd = [exe, str(audio_path), "--output-dir", str(out_dir), "--output-format", "vtt"]
+        elif chosen == "whisper":
+            cmd = [exe, str(audio_path), "--output_dir", str(out_dir), "--output_format", "vtt", "--model", "base"]
+        else:
+            model_path = _find_whisper_cpp_model()
+            if model_path is None:
+                return (
+                    None,
+                    chosen,
+                    "whisper-cli is installed, but no ggml-*.bin model was found. "
+                    "Set UNSPOOL_WHISPER_MODEL=/path/to/ggml-base.en.bin (or place it in ~/.cache/whisper-cpp/).",
+                )
+            prefix = out_dir / "transcript"
+            cmd = [exe, "-m", str(model_path), "-f", str(audio_path), "-ovtt", "-of", str(prefix)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip().splitlines()
+            tail = err[-1] if err else f"exit {proc.returncode}"
+            return None, chosen, f"Local transcription with {chosen} failed: {tail}"
+        vtts = sorted(out_dir.glob("*.vtt"))
+        if not vtts:
+            return None, chosen, f"{chosen} finished without producing a .vtt file."
+        dest = run_dir / "whisper.vtt"
+        shutil.move(str(vtts[0]), str(dest))
+        return dest, chosen, None
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def extract_chapters(info: dict) -> list[dict]:
+    """Normalize yt-dlp YouTube chapters into clean timestamped dicts."""
+    raw = info.get("chapters") or []
+    chapters: list[dict] = []
+    for idx, ch in enumerate(raw, start=1):
+        if not isinstance(ch, dict):
+            continue
+        title = str(ch.get("title") or "").strip()
+        start_s = float(ch.get("start_time") or 0.0)
+        end_s = float(ch.get("end_time") or start_s)
+        if not title:
+            continue
+        chapters.append({
+            "index": idx,
+            "title": title,
+            "start_seconds": round(start_s, 2),
+            "end_seconds": round(end_s, 2),
+            "start_timestamp": format_time(start_s, include_ms=False),
+            "end_timestamp": format_time(end_s, include_ms=False),
+        })
+    return chapters
+
+
+def _path_size(path: Path) -> int:
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fname in files:
+            try:
+                total += (Path(root) / fname).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def format_bytes(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024.0 or unit == "GB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def clean_runs(targets: list[Path], dry_run: bool = False) -> dict:
+    """Remove raw video, audio, frames, contact sheets, and scaffold files while protecting
+    finished Markdown (`training.md`, `reference.md`, custom notes) and `hero_frames/`."""
+    removable_dirs = {"frames", "contact_sheets", "_asr"}
+    removable_exact = {"clip.mp4", "audio.mp3", "video.md", "summary.json", "transcript.txt", "whisper.vtt"}
+    removable_prefixes = ("video.",)
+    removable_exts = {".vtt", ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".part"}
+
+    removed: list[str] = []
+    preserved: list[str] = []
+    freed_bytes = 0
+
+    for run_dir in targets:
+        resolved = run_dir.expanduser().resolve()
+        if not resolved.is_dir():
+            raise UnspoolError(f"Run directory not found: {resolved}")
+        for entry in sorted(resolved.iterdir()):
+            name = entry.name
+            if name in ("training.md", "reference.md", "hero_frames"):
+                preserved.append(str(entry))
+                continue
+            should_remove = (
+                (entry.is_dir() and name in removable_dirs)
+                or (
+                    entry.is_file()
+                    and (
+                        name in removable_exact
+                        or name.startswith(removable_prefixes)
+                        or entry.suffix.lower() in removable_exts
+                    )
+                )
+            )
+            if should_remove:
+                freed_bytes += _path_size(entry)
+                removed.append(str(entry))
+                if not dry_run:
+                    if entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink(missing_ok=True)
+            else:
+                preserved.append(str(entry))
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "runs_cleaned": len(targets),
+        "removed_count": len(removed),
+        "freed_bytes": freed_bytes,
+        "freed_human": format_bytes(freed_bytes),
+        "removed": removed,
+        "preserved": preserved,
+    }
 
 
 def extract_audio(
@@ -677,6 +925,20 @@ def write_training_markdown(
     if tags:
         lines.append(f"- **Tags:** {', '.join(str(t) for t in tags[:20])}")
 
+    chapters = metadata.get("chapters") or []
+    if chapters:
+        lines.extend([
+            "",
+            "## Chapters",
+            "",
+            "| # | Start | End | Title |",
+            "|---:|---|---|---|",
+        ])
+        for ch in chapters:
+            lines.append(
+                f"| {ch['index']} | `{ch['start_timestamp']}` | `{ch['end_timestamp']}` | {ch['title']} |"
+            )
+
     if pacing:
         lines.extend([
             "",
@@ -771,6 +1033,9 @@ def run_extract(
     concurrent_fragments: int = 8,
     start: float | None = None,
     end: float | None = None,
+    timestamps: list[float] | None = None,
+    dedup: bool = False,
+    transcribe: str = "off",
     save_clip: bool = False,
     contact_sheet: bool = False,
     sheet_grid: tuple[int, int] = (4, 4),
@@ -829,37 +1094,61 @@ def run_extract(
 
     cues: list[dict] = []
     transcript_path: Path | None = None
+    transcript_source: str | None = None
+    transcription_note: str | None = None
     if vtt_path is not None:
         raw_cues = parse_vtt_cues(vtt_path)
         transcript_path = run_dir / "transcript.txt"
         cues = write_transcript(raw_cues, transcript_path, start, end)
+        transcript_source = "captions"
 
     audio_path: Path | None = None
-    if (audio or not cues) and probe.get("audio_codec"):
+    if (audio or not cues or transcribe != "off") and probe.get("audio_codec"):
         audio_path = extract_audio(ffmpeg, video_path, run_dir / "audio.mp3", start, end, ffmpeg_threads)
 
+    if not cues and audio_path is not None and transcribe != "off":
+        asr_vtt, used_backend, transcription_note = transcribe_audio_local(audio_path, run_dir, backend=transcribe)
+        if asr_vtt is not None:
+            raw_cues = parse_vtt_cues(asr_vtt)
+            transcript_path = run_dir / "transcript.txt"
+            cues = write_transcript(raw_cues, transcript_path, start, end)
+            transcript_source = used_backend
+
     frames: list[dict] = []
+    effective_mode = "timestamps" if timestamps else mode
     if not no_frames:
-        frames = extract_frames(
-            ffmpeg,
-            video_path,
-            run_dir / "frames",
-            mode,
-            probe.get("video_codec"),
-            start,
-            end,
-            fps,
-            scene_threshold,
-            max_frames,
-            width,
-            ffmpeg_threads,
-        )
+        if timestamps:
+            frames = extract_timestamps(
+                ffmpeg,
+                video_path,
+                run_dir / "frames",
+                timestamps,
+                width,
+                ffmpeg_threads,
+            )
+        else:
+            frames = extract_frames(
+                ffmpeg,
+                video_path,
+                run_dir / "frames",
+                mode,
+                probe.get("video_codec"),
+                start,
+                end,
+                fps,
+                scene_threshold,
+                max_frames,
+                width,
+                dedup=dedup,
+                ffmpeg_threads=ffmpeg_threads,
+            )
 
     contact_sheets: list[dict] = []
     if contact_sheet and frames:
         cols, rows = sheet_grid
         contact_sheets = build_contact_sheets(
             ffmpeg,
+            ffprobe,
             run_dir / "frames",
             run_dir / "contact_sheets",
             frames,
@@ -869,9 +1158,10 @@ def run_extract(
         )
 
     pacing: dict | None = None
-    if mode == "scene" and frames:
+    if effective_mode == "scene" and frames:
         pacing = compute_pacing_stats(frames, probe.get("duration") or 0.0, start, end)
 
+    chapters = extract_chapters(info)
     metadata = {
         "title": info.get("title") or video_path.stem,
         "uploader": info.get("uploader") or info.get("channel"),
@@ -879,6 +1169,7 @@ def run_extract(
         "upload_date": info.get("upload_date"),
         "url": info.get("webpage_url") or source,
         "tags": info.get("tags") or [],
+        "chapters": chapters,
         "description": (info.get("description") or "")[:3000],
         **probe,
     }
@@ -890,7 +1181,7 @@ def run_extract(
         frames,
         contact_sheets,
         audio_path,
-        mode,
+        effective_mode,
         preset=preset,
         pacing=pacing,
     )
@@ -905,10 +1196,14 @@ def run_extract(
         "clip_path": str(clip_path) if clip_path else None,
         "audio_path": str(audio_path) if audio_path else None,
         "transcript_path": str(transcript_path) if transcript_path else None,
+        "transcript_source": transcript_source,
+        "transcription_note": transcription_note,
         "frames_dir": str(run_dir / "frames") if frames else None,
         "contact_sheets": contact_sheets,
-        "extraction_mode": mode,
+        "extraction_mode": effective_mode,
+        "dedup": dedup,
         "frame_count": len(frames),
+        "chapter_count": len(chapters),
         "pacing": {k: v for k, v in pacing.items() if k != "shots"} if pacing else None,
         "metadata": metadata,
     }

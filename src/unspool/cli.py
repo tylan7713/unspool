@@ -8,10 +8,19 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import UnspoolError, check_dependencies, expand_playlist, is_url, parse_time, run_batch, run_extract
+from .core import (
+    UnspoolError,
+    check_dependencies,
+    clean_runs,
+    expand_playlist,
+    is_url,
+    parse_time,
+    run_batch,
+    run_extract,
+)
 from .skill_template import AGENT_PROMPT, SKILL_MD
 
-SUBCOMMANDS = {"extract", "doctor", "init-agent", "prompt"}
+SUBCOMMANDS = {"extract", "clean", "doctor", "init-agent", "prompt"}
 
 
 def _time_arg(value: str) -> float:
@@ -19,6 +28,13 @@ def _time_arg(value: str) -> float:
         return parse_time(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _timestamps_arg(value: str) -> list[float]:
+    parts = [p.strip() for p in value.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("--timestamps requires at least one timestamp (e.g. 0:12,0:34.5,1:08)")
+    return [_time_arg(p) for p in parts]
 
 
 def _grid_arg(value: str) -> tuple[int, int]:
@@ -61,7 +77,7 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         "--preset",
         choices=("tutorial", "reference"),
         default="tutorial",
-        help="Workflow preset: 'tutorial' (default) or 'reference' (defaults to --mode scene --contact-sheet + pacing stats for non-tutorial inspiration videos)",
+        help="Workflow preset: 'tutorial' (default) or 'reference' (defaults to --mode scene --contact-sheet + pacing stats)",
     )
     parser.add_argument(
         "--mode",
@@ -75,6 +91,16 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=0.25,
         help="Scene threshold 0..1 for --mode scene (default: 0.25)",
+    )
+    parser.add_argument(
+        "--timestamps",
+        type=_timestamps_arg,
+        help="Fast-seek exact comma-separated timestamps only (e.g. 0:12,0:34.5,1:08)",
+    )
+    parser.add_argument(
+        "--dedup",
+        action="store_true",
+        help="Drop near-identical consecutive frames using ffmpeg mpdecimate (great for slides & talking heads)",
     )
     parser.add_argument("--max-frames", type=int, default=0, help="Optional frame cap (default: 0 = unlimited)")
     parser.add_argument(
@@ -106,7 +132,7 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--contact-sheet",
         action="store_true",
-        help="Also generate tiled contact sheet JPEGs for fast AI visual skimming",
+        help="Generate tiled contact sheet JPEGs with `#NNNN MM:SS` timestamp badges",
     )
     parser.add_argument(
         "--sheet-grid",
@@ -119,6 +145,14 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         "--audio",
         action="store_true",
         help="Always extract 16kHz mono audio.mp3 (auto-extracted when no captions exist)",
+    )
+    parser.add_argument(
+        "--transcribe",
+        nargs="?",
+        const="auto",
+        default="off",
+        choices=("off", "auto", "mlx_whisper", "whisper", "whisper-cli"),
+        help="Run a local Whisper binary when captions are missing (auto-detects mlx_whisper, whisper, whisper-cli)",
     )
     parser.add_argument("--sub-langs", default="en.*,en", help="Subtitle languages for yt-dlp (default: en.*,en)")
     parser.add_argument("--cookies", help="Path to Netscape cookies.txt for login-gated videos")
@@ -164,7 +198,38 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"Missing dependencies: {', '.join(report['missing'])}")
             print(f"Install with: {report['install_hints'].get('recommended')}")
+        transcribers = report.get("optional_transcribers") or {}
+        if transcribers:
+            print("Optional local transcribers:")
+            for name, path in transcribers.items():
+                print(f"  - {name}: {path}")
+        else:
+            print("Optional local transcribers: none detected (audio.mp3 is still extracted for multimodal agents)")
     return 0 if report["ok"] else 2
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    targets: list[Path] = [Path(t) for t in (args.targets or [])]
+    if args.all:
+        base = Path(args.out_dir).expanduser().resolve()
+        if not base.is_dir():
+            sys.exit(f"Error: Output directory not found: {base}")
+        targets.extend(sorted(p for p in base.iterdir() if p.is_dir()))
+    if not targets:
+        sys.exit("Error: Pass one or more run directories, or use --all (with optional --out-dir).")
+    try:
+        result = clean_runs(targets, dry_run=args.dry_run)
+    except UnspoolError as exc:
+        sys.exit(f"Error: {exc}")
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        verb = "Would free" if args.dry_run else "Freed"
+        print(
+            f"{verb} {result['freed_human']} across {result['runs_cleaned']} run(s) "
+            f"({result['removed_count']} item(s) removed; {len(result['preserved'])} preserved)."
+        )
+    return 0
 
 
 def cmd_init_agent(args: argparse.Namespace) -> int:
@@ -194,7 +259,7 @@ def cmd_prompt(_args: argparse.Namespace) -> int:
 def cmd_extract(args: argparse.Namespace) -> int:
     sources = _load_sources(args)
     resolved_mode = args.mode if args.mode is not None else ("scene" if args.preset == "reference" else "fps")
-    resolved_contact_sheet = args.contact_sheet or (args.preset == "reference")
+    resolved_contact_sheet = args.contact_sheet or (args.preset == "reference" and not args.timestamps)
     common_kwargs = dict(
         out_dir=args.out_dir,
         preset=args.preset,
@@ -208,6 +273,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         concurrent_fragments=args.concurrent_fragments,
         start=args.start,
         end=args.end,
+        timestamps=args.timestamps,
+        dedup=args.dedup,
+        transcribe=args.transcribe,
         save_clip=args.save_clip,
         contact_sheet=resolved_contact_sheet,
         sheet_grid=args.sheet_grid,
@@ -236,17 +304,17 @@ def build_parser() -> argparse.ArgumentParser:
         prog="unspool",
         description=(
             "Unspool YouTube, Instagram, and local videos in parallel via yt-dlp + ffmpeg into "
-            "frame-by-frame visuals, contact sheets, captions, audio, and clean training Markdown."
+            "frame-by-frame visuals, timestamped contact sheets, captions, audio, and clean Markdown."
         ),
         epilog=(
             "Shorthand: `unspool <URL1> [URL2 ...] [extract options]` runs `extract` directly.\n"
             "Examples:\n"
             "  unspool doctor\n"
             "  unspool init-agent\n"
-            "  unspool \"https://www.instagram.com/reel/...\" --mode all\n"
             "  unspool \"https://www.instagram.com/reel/...\" --preset reference\n"
-            "  unspool \"<url1>\" \"<url2>\" \"<url3>\" --jobs 3 --mode keyframes --contact-sheet\n"
-            "  unspool --from-file links.txt --jobs 4 --mode scene"
+            "  unspool \"<url>\" --mode fps --fps 1 --dedup --contact-sheet\n"
+            "  unspool \"<run_dir>/video.mp4\" --timestamps 0:12,0:34.5,1:08 --width 0\n"
+            "  unspool clean --all"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -258,7 +326,18 @@ def build_parser() -> argparse.ArgumentParser:
     add_extract_args(p_extract)
     p_extract.set_defaults(func=cmd_extract)
 
-    p_doctor = sub.add_parser("doctor", help="Check that yt-dlp, ffmpeg, and ffprobe are installed")
+    p_clean = sub.add_parser(
+        "clean",
+        help="Remove raw video/audio/frames while protecting training.md, reference.md, and hero_frames/",
+    )
+    p_clean.add_argument("targets", nargs="*", help="One or more run directories to clean")
+    p_clean.add_argument("--all", action="store_true", help="Clean every run directory inside --out-dir")
+    p_clean.add_argument("--out-dir", default="./unspool-runs", help="Base runs directory for --all (default: ./unspool-runs)")
+    p_clean.add_argument("--dry-run", action="store_true", help="Report what would be removed without deleting")
+    p_clean.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_clean.set_defaults(func=cmd_clean)
+
+    p_doctor = sub.add_parser("doctor", help="Check yt-dlp, ffmpeg, ffprobe, and optional local Whisper binaries")
     p_doctor.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_doctor.set_defaults(func=cmd_doctor)
 
@@ -278,7 +357,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    # Route shorthand invocations (`unspool <url> ...` or `unspool --from-file ...`) to `extract`
     if raw_args and raw_args[0] not in SUBCOMMANDS and raw_args[0] not in ("-h", "--help", "-V", "--version"):
         raw_args = ["extract", *raw_args]
 
