@@ -16,10 +16,16 @@ This single command automatically:
 
 ### Alternative Install Methods
 
-**Direct from GitHub with `uv` or `pipx` (macOS, Linux, Windows):**
+**From PyPI with `uv`, `pipx`, or `pip` (macOS, Linux, Windows):**
+```bash
+uv tool install unspool-cli && unspool init-agent
+# or: pipx install unspool-cli && unspool init-agent
+# or: pip install unspool-cli && unspool init-agent
+```
+
+**Direct from GitHub:**
 ```bash
 uv tool install git+https://github.com/tylan7713/unspool.git && unspool init-agent
-# or: pipx install git+https://github.com/tylan7713/unspool.git && unspool init-agent
 ```
 
 **Windows prerequisites:**

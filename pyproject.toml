@@ -1,16 +1,39 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "unspool"
-version = "0.4.1"
-description = "Unspool YouTube, Instagram, and local videos in parallel into frame-by-frame visuals, contact sheets, captions, audio, and clean Markdown for AI agents."
+name = "unspool-cli"
+version = "0.4.2"
+description = "Unspool YouTube, Instagram, and local videos in parallel into frame-by-frame visuals, timestamped contact sheets, captions, audio, and clean Markdown for AI agents."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 dependencies = []
-keywords = ["yt-dlp", "ffmpeg", "markdown", "video", "youtube", "instagram", "ai-agents"]
+authors = [{ name = "Tyler Landis" }]
+keywords = ["yt-dlp", "ffmpeg", "markdown", "video", "youtube", "instagram", "ai-agents", "cli"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/tylan7713/unspool"
+Repository = "https://github.com/tylan7713/unspool"
+Issues = "https://github.com/tylan7713/unspool/issues"
 
 [project.scripts]
 unspool = "unspool.cli:main"
