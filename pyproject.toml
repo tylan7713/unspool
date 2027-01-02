@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77.0.0"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,8 +11,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = [
-    "pillow>=10.0.0",
-    "numpy>=1.26.0",
+    "pillow>=12.3.0",
+    "numpy>=2.2.6",
 ]
 authors = [{ name = "Tyler Landis" }]
 keywords = ["yt-dlp", "ffmpeg", "markdown", "video", "youtube", "instagram", "ai-agents", "cli", "creative-telemetry"]
@@ -34,8 +34,8 @@ classifiers = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0.0",
-    "ruff>=0.6.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]
 
 [project.urls]
