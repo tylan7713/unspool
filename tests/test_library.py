@@ -86,6 +86,12 @@ def test_url_download_cache_hit_skips_redownload(
         download_called = True
         raise AssertionError("download_media should not have been called on cache hit!")
 
+    orig_require = core_mod.require_binary
+    monkeypatch.setattr(
+        core_mod,
+        "require_binary",
+        lambda name: "/usr/bin/yt-dlp" if name == "yt-dlp" else orig_require(name),
+    )
     monkeypatch.setattr(core_mod, "download_media", fail_if_downloaded)
 
     # Re-run using a different URL variant (youtu.be + tracking param) -> instant cache hit!
