@@ -118,6 +118,170 @@ def classify_motion(score: float | None) -> str:
     return "high-motion"
 
 
+def default_smart_budget(duration: float) -> int:
+    """Choose a sensible vision-LLM frame budget from video duration when --budget is omitted."""
+    if duration <= 30.0:
+        return 16
+    if duration <= 120.0:
+        return 24
+    if duration <= 900.0:
+        return 32
+    return 48
+
+
+def select_budgeted_shots(
+    sample_timestamps: np.ndarray,
+    sample_frames: np.ndarray,
+    *,
+    budget: int,
+    span_start: float,
+    span_end: float,
+    chapters: list[dict] | None = None,
+    heatmap_peaks: list[dict] | None = None,
+) -> list[dict]:
+    """Select up to `budget` high-information shot intervals & representative frames across a video.
+
+    Combines:
+      1. Opening hook anchor
+      2. Chapter starts & YouTube Most-Replayed heatmap peaks (when present)
+      3. Top visual transition peaks (RGB delta + luma histogram delta)
+      4. Temporal gap-filling so long static spans still get coverage
+    Then picks the sharpest settled frame inside each resulting interval.
+    """
+    n = len(sample_timestamps)
+    target = max(1, int(budget))
+    span = max(0.1, span_end - span_start)
+
+    if n == 0 or sample_frames.shape[0] != n:
+        # Uniform fallback if stream sampling yielded no frames
+        pts = np.linspace(span_start, span_end, min(target, max(1, int(round(span)) + 1)), endpoint=False)
+        out: list[dict] = []
+        for idx, t in enumerate(pts):
+            t_end = float(pts[idx + 1]) if idx + 1 < len(pts) else span_end
+            out.append({
+                "shot_start_seconds": round(float(t), 3),
+                "shot_end_seconds": round(t_end, 3),
+                "selected_seconds": round(0.5 * (float(t) + t_end), 3),
+                "selection_reason": "hook" if idx == 0 else "gap_fill",
+                "sharpness": None,
+                "motion_score": None,
+                "motion_label": "brief",
+                "palette": [],
+            })
+        return out
+
+    # Compute combined consecutive visual change score (RGB mean abs diff + 16-bin luma hist L1 diff)
+    f32 = sample_frames.astype(np.float32)
+    luma = 0.299 * f32[..., 0] + 0.587 * f32[..., 1] + 0.114 * f32[..., 2]
+    change_scores = np.zeros(n, dtype=np.float32)
+    if n >= 2:
+        rgb_diff = np.abs(f32[1:] - f32[:-1]).mean(axis=(1, 2, 3))
+        # Normalized 16-bin luminance histogram delta per frame
+        bins = np.clip((luma / 16.0).astype(np.int32), 0, 15).reshape(n, -1)
+        hists = np.zeros((n, 16), dtype=np.float32)
+        for i in range(n):
+            hists[i] = np.bincount(bins[i], minlength=16)
+        hists /= max(1.0, float(bins.shape[1]))
+        hist_diff = np.abs(hists[1:] - hists[:-1]).sum(axis=1) * 50.0
+        change_scores[1:] = rgb_diff + hist_diff
+
+    min_sep = max(0.25, min(1.5, span / (target * 2.2)))
+
+    # Maintain cut anchors as list of (timestamp, reason, priority)
+    anchors: list[tuple[float, str]] = [(span_start, "hook")]
+
+    def _try_add_anchor(ts: float, reason: str, sep: float = min_sep) -> bool:
+        if len(anchors) >= target:
+            return False
+        if not (span_start <= ts < span_end):
+            return False
+        if any(abs(ts - existing_t) < sep for existing_t, _ in anchors):
+            return False
+        anchors.append((ts, reason))
+        return True
+
+    # 1. Anchor YouTube chapter starts (up to ~40% of budget so chapters never crowd out visuals)
+    chapter_cap = max(1, int(target * 0.4))
+    added_ch = 0
+    for ch in chapters or []:
+        if added_ch >= chapter_cap:
+            break
+        ts = float(ch.get("start_seconds", 0.0))
+        if _try_add_anchor(ts, "chapter", sep=max(min_sep, 1.0)):
+            added_ch += 1
+
+    # 2. Anchor YouTube Most-Replayed heatmap peaks (up to 5 peaks)
+    for pk in (heatmap_peaks or [])[:5]:
+        ts = float(pk.get("start_seconds", 0.0))
+        _try_add_anchor(ts, "heatmap_peak", sep=max(min_sep, 1.0))
+
+    # 3. Rank visual change local maxima (strongest cuts / transitions first)
+    scene_slots = max(0, target - len(anchors))
+    # Reserve ~25% of remaining slots for temporal gap-filling when budget >= 8
+    max_scene_adds = max(1, int(round(scene_slots * 0.78))) if target >= 8 else scene_slots
+    peak_candidates: list[tuple[float, float]] = []
+    threshold_floor = max(4.0, float(np.percentile(change_scores, 65))) if n >= 3 else 4.0
+    for i in range(1, n):
+        sc = float(change_scores[i])
+        if sc < threshold_floor:
+            continue
+        left_ok = sc >= float(change_scores[i - 1])
+        right_ok = (i == n - 1) or (sc >= float(change_scores[i + 1]))
+        if left_ok and right_ok:
+            peak_candidates.append((sc, float(sample_timestamps[i])))
+
+    peak_candidates.sort(key=lambda item: item[0], reverse=True)
+    added_scenes = 0
+    for _score, ts in peak_candidates:
+        if added_scenes >= max_scene_adds or len(anchors) >= target:
+            break
+        if _try_add_anchor(ts, "scene_peak", sep=min_sep):
+            added_scenes += 1
+
+    # 4. Fill widest temporal gaps until we reach target budget (or gaps shrink below min_sep * 2)
+    while len(anchors) < target:
+        anchors.sort(key=lambda item: item[0])
+        widest_gap = 0.0
+        widest_mid = None
+        for idx, (t_a, _r) in enumerate(anchors):
+            t_b = anchors[idx + 1][0] if idx + 1 < len(anchors) else span_end
+            gap = t_b - t_a
+            if gap > widest_gap:
+                widest_gap = gap
+                widest_mid = 0.5 * (t_a + t_b)
+        if widest_mid is None or widest_gap < max(0.5, min_sep * 1.6):
+            break
+        if not _try_add_anchor(widest_mid, "gap_fill", sep=min_sep * 0.8):
+            break
+
+    anchors.sort(key=lambda item: item[0])
+    anchors = anchors[:target]
+
+    shot_bounds: list[tuple[float, float]] = []
+    reasons: list[str] = []
+    for idx, (s_start, reason) in enumerate(anchors):
+        s_end = anchors[idx + 1][0] if idx + 1 < len(anchors) else max(span_end, s_start)
+        shot_bounds.append((round(s_start, 3), round(s_end, 3)))
+        reasons.append(reason)
+
+    visual_metrics = analyze_shots_visual(
+        shot_bounds,
+        sample_timestamps,
+        sample_frames,
+        shot_frame_mode="sharpest",
+    )
+
+    plan: list[dict] = []
+    for (s_start, s_end), reason, metrics in zip(shot_bounds, reasons, visual_metrics, strict=True):
+        plan.append({
+            "shot_start_seconds": s_start,
+            "shot_end_seconds": s_end,
+            "selection_reason": reason,
+            **metrics,
+        })
+    return plan
+
+
 def analyze_shots_visual(
     shot_bounds: list[tuple[float, float]],
     sample_timestamps: np.ndarray,

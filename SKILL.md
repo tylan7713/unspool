@@ -12,7 +12,7 @@ description: >-
   videos).
 license: MIT
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
 ---
 
 # unspool
@@ -77,6 +77,20 @@ Choose the workflow from the user's intent:
   unspool zoom "<run_dir>" --range 0:04-0:07 --clip webp --hero
   unspool zoom "<run_dir>" --shot 4 --clip mp4 --hero
   ```
+- **Smart adaptive token-budget sampling (`--budget N` / `--mode smart`):**
+  ```bash
+  # Fit ANY length video (15s Reel or 2hr talk) inside a target frame budget,
+  # balancing visual transitions, chapter starts, YouTube heatmap peaks & gap fills
+  unspool "<URL-or-local-path>" --budget 24 --contact-sheet
+  ```
+- **Multi-video comparison & visual board (`--compare` / `unspool compare`):**
+  ```bash
+  # Batch reference videos in parallel and auto-generate comparison.md + comparison_board.jpg
+  unspool "<url1>" "<url2>" "<url3>" --jobs 3 --preset reference --compare
+
+  # Or compare existing runs later
+  unspool compare --all --out-dir ./unspool-runs --preset reference
+  ```
 - **Multiple videos in parallel:**
   ```bash
   unspool "<url1>" "<url2>" "<url3>" --jobs 3 --preset reference
@@ -84,6 +98,8 @@ Choose the workflow from the user's intent:
   ```
 
 Helpful flags:
+- `--budget N` / `--mode smart` — Adaptive token-budget sampling (anchors hook, chapters, YouTube heatmap peaks, top visual transitions, and gap fills into `<= N` sharp frames).
+- `--compare` — Auto-generate side-by-side `comparison.md` + visual `comparison_board.jpg` after a multi-video batch.
 - `--max-height 720` (default short-edge cap: `1280x720` landscape or `720x1280` vertical Reels; `0` for original 4K).
 - `--start` / `--end` — Slice-download just that time window on remote URLs when supported (`yt-dlp --download-sections`).
 - `--shot-frame sharpest|midpoint|cut` — Control which frame represents each detected shot in `scene` mode (default: `sharpest`).

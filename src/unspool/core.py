@@ -14,13 +14,21 @@ from .analysis import (
     analyze_audio_and_beats,
     compute_grade_tokens,
     compute_pacing_stats,
+    default_smart_budget,
     extract_palette_from_rgb,
     render_movie_barcode,
     sample_video_stream,
+    select_budgeted_shots,
 )
 from .clean import clean_runs
+from .compare import compare_runs
 from .doctor import check_dependencies, detect_transcribers
-from .extract import extract_clean_scene_frames, extract_frames, extract_timestamps
+from .extract import (
+    extract_clean_scene_frames,
+    extract_frames,
+    extract_smart_budget_frames,
+    extract_timestamps,
+)
 from .markdown import write_training_markdown
 from .media import (
     UnspoolError,
@@ -66,6 +74,7 @@ def run_extract(
     fps: float = 1.0,
     scene_threshold: float = 0.25,
     shot_frame: str = "sharpest",
+    budget: int = 0,
     telemetry: bool | None = None,
     max_frames: int = 0,
     width: int = 1024,
@@ -99,6 +108,8 @@ def run_extract(
         raise UnspoolError("--scene-threshold must be between 0 and 1.")
     if shot_frame not in ("sharpest", "midpoint", "cut"):
         raise UnspoolError("--shot-frame must be 'sharpest', 'midpoint', or 'cut'.")
+    if budget < 0:
+        raise UnspoolError("--budget must be >= 0.")
     if start is not None and end is not None and end <= start:
         raise UnspoolError("--end must be greater than --start.")
 
@@ -185,13 +196,16 @@ def run_extract(
             cues = write_transcript(raw_cues, transcript_path, start, end)
             transcript_source = used_backend
 
-    effective_mode = "timestamps" if timestamps else mode
+    chapters = extract_chapters(info)
+    heatmap_peaks = extract_heatmap_peaks(info)
 
-    # Single fast low-res RGB stream sample for clean-shot sharpness, motion, color, & movie barcode
+    effective_mode = "timestamps" if timestamps else ("smart" if (budget > 0 or mode == "smart") else mode)
+
+    # Single fast low-res RGB stream sample for smart budgeting, clean-shot sharpness, motion, color, & movie barcode
     need_stream_sample = (
         not no_frames
         and not timestamps
-        and (telemetry_enabled or (effective_mode == "scene" and shot_frame != "cut"))
+        and (telemetry_enabled or effective_mode == "smart" or (effective_mode == "scene" and shot_frame != "cut"))
     )
     sample_timestamps = np.empty(0, dtype=np.float64)
     sample_frames = np.empty((0, 0, 0, 3), dtype=np.uint8)
@@ -219,6 +233,24 @@ def run_extract(
                 width=width,
                 ffmpeg_threads=ffmpeg_threads,
                 local_offset=local_offset,
+            )
+        elif effective_mode == "smart":
+            frames = extract_smart_budget_frames(
+                ffmpeg,
+                video_path,
+                run_dir / "frames",
+                duration=float(probe.get("duration") or 0.0),
+                budget=budget,
+                width=width,
+                local_start=local_start,
+                local_end=local_end,
+                abs_origin=abs_origin,
+                local_offset=local_offset,
+                sample_timestamps=sample_timestamps,
+                sample_frames=sample_frames,
+                chapters=chapters,
+                heatmap_peaks=heatmap_peaks,
+                ffmpeg_threads=ffmpeg_threads,
             )
         elif mode == "scene" and (shot_frame != "cut" or telemetry_enabled) and not dedup:
             frames = extract_clean_scene_frames(
@@ -280,7 +312,7 @@ def run_extract(
     if telemetry_enabled and probe.get("audio_codec"):
         cut_ts = (
             [float(f.get("shot_start_seconds", f["seconds"])) for f in frames]
-            if effective_mode == "scene"
+            if effective_mode in ("scene", "smart")
             else []
         )
         audio_analysis = analyze_audio_and_beats(
@@ -294,7 +326,7 @@ def run_extract(
         )
 
     pacing: dict | None = None
-    if effective_mode == "scene" and frames:
+    if effective_mode in ("scene", "smart") and frames:
         pacing = compute_pacing_stats(
             frames,
             orig_duration,
@@ -316,8 +348,6 @@ def run_extract(
             audio_analysis=audio_analysis,
         )
 
-    chapters = extract_chapters(info)
-    heatmap_peaks = extract_heatmap_peaks(info)
     metadata = {
         "title": info.get("title") or video_path.stem,
         "uploader": info.get("uploader") or info.get("channel"),
@@ -407,7 +437,7 @@ def run_extract(
     return {**summary, "summary_path": str(summary_path)}
 
 
-def run_batch(sources: list[str], jobs: int = 3, **extract_kwargs) -> dict:
+def run_batch(sources: list[str], jobs: int = 3, compare: bool = False, **extract_kwargs) -> dict:
     """Process multiple sources concurrently with isolated per-video error handling."""
     workers = max(1, min(jobs, len(sources)))
     cpu_count = os.cpu_count() or 4
@@ -434,8 +464,19 @@ def run_batch(sources: list[str], jobs: int = 3, **extract_kwargs) -> dict:
                 ordered_results[idx] = res
 
     results = [r for r in ordered_results if r is not None]
-    ok_count = sum(1 for r in results if r.get("ok"))
-    return {
+    ok_runs = [r for r in results if r.get("ok")]
+    ok_count = len(ok_runs)
+
+    comparison: dict | None = None
+    if compare and ok_count >= 2:
+        out_base = Path(str(extract_kwargs.get("out_dir") or "./unspool-runs")).expanduser().resolve()
+        comparison = compare_runs(
+            [Path(r["run_dir"]) for r in ok_runs],
+            out_markdown=out_base / "comparison.md",
+            board_path=out_base / "comparison_board.jpg",
+        )
+
+    payload: dict = {
         "batch": True,
         "total": len(results),
         "ok_count": ok_count,
@@ -443,6 +484,9 @@ def run_batch(sources: list[str], jobs: int = 3, **extract_kwargs) -> dict:
         "jobs": workers,
         "results": results,
     }
+    if comparison is not None:
+        payload["comparison"] = comparison
+    return payload
 
 
 __all__ = [
@@ -453,8 +497,10 @@ __all__ = [
     "check_dependencies",
     "choose_sheet_grid",
     "clean_runs",
+    "compare_runs",
     "compute_grade_tokens",
     "compute_pacing_stats",
+    "default_smart_budget",
     "detect_transcribers",
     "download_video",
     "ensure_path",
@@ -465,6 +511,7 @@ __all__ = [
     "extract_frames",
     "extract_heatmap_peaks",
     "extract_palette_from_rgb",
+    "extract_smart_budget_frames",
     "extract_timestamps",
     "format_bytes",
     "format_time",
@@ -487,6 +534,7 @@ __all__ = [
     "run_zoom",
     "sample_video_stream",
     "select_best_subtitle",
+    "select_budgeted_shots",
     "transcribe_audio_local",
     "trim_clip",
     "write_training_markdown",

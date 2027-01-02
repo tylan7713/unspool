@@ -48,7 +48,7 @@ unspool init-agent --mcp-json --mcp-out-dir ~/unspool-runs
 unspool mcp --out-dir ./unspool-runs
 ```
 
-Exposed MCP tools: `inspect_video`, `unspool_video`, `get_contact_sheet`, `zoom_video`, `extract_clip`, `get_telemetry`, and `clean_run`.
+Exposed MCP tools: `inspect_video`, `unspool_video` (with `budget=N`), `get_contact_sheet`, `zoom_video`, `extract_clip`, `get_telemetry`, `compare_runs`, and `clean_run`.
 
 ### Reference / Inspiration Videos (Creative Telemetry & Craft Specs)
 ```bash
@@ -59,8 +59,14 @@ unspool inspect "https://www.youtube.com/watch?v=..."
 # + per-shot motion intensity + aspect-aware contact sheets with bottom audio waveform strip
 unspool "https://www.instagram.com/reel/..." --preset reference
 
-# Batch multiple reference videos in parallel
-unspool "<url1>" "<url2>" "<url3>" --jobs 3 --preset reference
+# Batch multiple reference videos in parallel + auto-build comparison.md & comparison_board.jpg
+unspool "<url1>" "<url2>" "<url3>" --jobs 3 --preset reference --compare
+
+# Compare any existing runs side by side (hook length, cuts/min, BPM, beat-sync %, shared HEX colors)
+unspool compare --all --out-dir ./unspool-runs --preset reference
+
+# Adaptive token-budget sampling: fit ANY length video into 24 high-information frames
+unspool "https://www.youtube.com/watch?v=..." --budget 24 --contact-sheet
 
 # Zoom into exact moments or shots inside an existing run (no orphan directories!)
 unspool zoom "<run_dir>" --timestamps 0:12,0:34.5,1:08

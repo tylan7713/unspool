@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .analysis import analyze_shots_visual
+from .analysis import analyze_shots_visual, default_smart_budget, select_budgeted_shots
 from .media import UnspoolError, detect_hwaccel, format_time, local_ffmpeg_input, run_cmd
 
 PTS_RE = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
@@ -179,6 +179,70 @@ def extract_clean_scene_frames(
         fr["motion_score"] = metrics["motion_score"]
         fr["motion_label"] = metrics["motion_label"]
         fr["palette"] = metrics["palette"]
+    return frames
+
+
+def extract_smart_budget_frames(
+    ffmpeg: str,
+    video_path: Path,
+    frames_dir: Path,
+    *,
+    duration: float,
+    budget: int,
+    width: int,
+    local_start: float | None = None,
+    local_end: float | None = None,
+    abs_origin: float = 0.0,
+    local_offset: float = 0.0,
+    sample_timestamps: np.ndarray | None = None,
+    sample_frames: np.ndarray | None = None,
+    chapters: list[dict] | None = None,
+    heatmap_peaks: list[dict] | None = None,
+    ffmpeg_threads: int = 0,
+) -> list[dict]:
+    """Adaptive token-budget sampling: pick up to `budget` high-information frames balancing
+    visual transitions, chapter starts, YouTube heatmap peaks, gap fills, and shot sharpness."""
+    span_end = (
+        abs_origin + (local_end - (local_start or 0.0))
+        if local_end is not None
+        else abs_origin + max(0.0, duration - (local_start or 0.0))
+    )
+    eff_budget = budget if budget > 0 else default_smart_budget(max(0.1, span_end - abs_origin))
+    s_ts = sample_timestamps if sample_timestamps is not None else np.empty(0, dtype=np.float64)
+    s_fr = sample_frames if sample_frames is not None else np.empty((0, 0, 0, 3), dtype=np.uint8)
+
+    plan = select_budgeted_shots(
+        s_ts,
+        s_fr,
+        budget=eff_budget,
+        span_start=abs_origin,
+        span_end=span_end,
+        chapters=chapters,
+        heatmap_peaks=heatmap_peaks,
+    )
+
+    chosen_timestamps = [item["selected_seconds"] for item in plan]
+    frames = extract_timestamps(
+        ffmpeg,
+        video_path,
+        frames_dir,
+        chosen_timestamps,
+        width=width,
+        ffmpeg_threads=ffmpeg_threads,
+        local_offset=local_offset,
+    )
+
+    for fr, item in zip(frames, plan, strict=False):
+        s_start = item["shot_start_seconds"]
+        s_end = item["shot_end_seconds"]
+        fr["shot_start_seconds"] = s_start
+        fr["shot_end_seconds"] = s_end
+        fr["shot_duration_seconds"] = round(max(0.0, s_end - s_start), 2)
+        fr["selection_reason"] = item["selection_reason"]
+        fr["sharpness"] = item["sharpness"]
+        fr["motion_score"] = item["motion_score"]
+        fr["motion_label"] = item["motion_label"]
+        fr["palette"] = item["palette"]
     return frames
 
 

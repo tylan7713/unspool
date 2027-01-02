@@ -245,6 +245,8 @@ def write_training_markdown(
             lines.append("")
             if spoken:
                 lines.append(f"- **Spoken:** {sanitize_untrusted_text(spoken, single_line=True)}")
+            if frame.get("selection_reason"):
+                lines.append(f"- **Selected via:** {frame['selection_reason']}")
             if frame.get("motion_label"):
                 lines.append(f"- **Motion:** {frame['motion_label']} (score {frame.get('motion_score')})")
             if frame.get("palette"):

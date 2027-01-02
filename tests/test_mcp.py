@@ -209,6 +209,7 @@ def test_mcp_stdio_wire_protocol_end_to_end(
                     "zoom_video",
                     "extract_clip",
                     "get_telemetry",
+                    "compare_runs",
                     "clean_run",
                 }.issubset(tool_names)
 

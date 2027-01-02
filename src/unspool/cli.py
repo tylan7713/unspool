@@ -17,13 +17,14 @@ from .agents import (
     uninstall_agent_skills,
 )
 from .clean import clean_runs
+from .compare import compare_runs
 from .core import run_batch, run_extract
 from .doctor import check_dependencies
 from .media import UnspoolError, expand_playlist, inspect_video, is_url, parse_time
 from .updater import maybe_print_update_notice, run_update
 from .zoom import parse_shot_list, parse_time_range, run_zoom
 
-SUBCOMMANDS = {"extract", "inspect", "zoom", "mcp", "clean", "update", "doctor", "init-agent", "prompt"}
+SUBCOMMANDS = {"extract", "inspect", "zoom", "compare", "mcp", "clean", "update", "doctor", "init-agent", "prompt"}
 
 
 def _time_arg(value: str) -> float:
@@ -98,11 +99,22 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--mode",
-        choices=("all", "fps", "scene", "keyframes"),
+        choices=("all", "fps", "scene", "keyframes", "smart"),
         default=None,
-        help="Frame mode: 'all' (every frame), 'fps' (fixed rate), 'scene' (visual cuts + pacing), or 'keyframes' (ultra-fast I-frames)",
+        help="Frame mode: 'all', 'fps', 'scene' (cuts + pacing), 'keyframes', or 'smart' (adaptive token-budget sampling)",
     )
     parser.add_argument("--fps", type=float, default=1.0, help="Frames/sec for --mode fps (default: 1.0)")
+    parser.add_argument(
+        "--budget",
+        type=int,
+        default=0,
+        help="Target frame budget for adaptive smart sampling (balances cuts, chapters, heatmap peaks & gap fills)",
+    )
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="When processing multiple videos, auto-generate comparison.md + comparison_board.jpg across all completed runs",
+    )
     parser.add_argument(
         "--scene-threshold",
         type=float,
@@ -340,6 +352,39 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compare(args: argparse.Namespace) -> int:
+    targets: list[Path] = [Path(t) for t in (args.targets or [])]
+    if args.all:
+        base = Path(args.out_dir).expanduser().resolve()
+        if not base.is_dir():
+            sys.exit(f"Error: Output directory not found: {base}")
+        targets.extend(sorted(p for p in base.iterdir() if p.is_dir()))
+    if len(targets) < 2:
+        sys.exit("Error: Pass at least 2 run directories, or use --all (with optional --out-dir).")
+
+    out_md = Path(args.out) if args.out else None
+    board = Path(args.board) if args.board else None
+    try:
+        result = compare_runs(
+            targets,
+            out_markdown=out_md,
+            board_path=board,
+            render_board=not args.no_board,
+            preset_filter=args.preset,
+        )
+    except UnspoolError as exc:
+        sys.exit(f"Error: {exc}")
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Compared {result['video_count']} video(s):")
+        print(f"  - Markdown: {result['markdown_path']}")
+        if result.get("board_path"):
+            print(f"  - Board:    {result['board_path']}")
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     from .mcp_server import run_mcp_server
 
@@ -395,13 +440,20 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def cmd_extract(args: argparse.Namespace) -> int:
     sources = _load_sources(args)
-    resolved_mode = args.mode if args.mode is not None else ("scene" if args.preset == "reference" else "fps")
-    resolved_contact_sheet = args.contact_sheet or (args.preset == "reference" and not args.timestamps)
+    resolved_mode = (
+        "smart"
+        if args.budget > 0 and args.mode is None
+        else (args.mode if args.mode is not None else ("scene" if args.preset == "reference" else "fps"))
+    )
+    resolved_contact_sheet = args.contact_sheet or (
+        (args.preset == "reference" or resolved_mode == "smart") and not args.timestamps
+    )
     common_kwargs = dict(
         out_dir=args.out_dir,
         preset=args.preset,
         mode=resolved_mode,
         fps=args.fps,
+        budget=args.budget,
         scene_threshold=args.scene_threshold,
         shot_frame=args.shot_frame,
         telemetry=args.telemetry,
@@ -435,7 +487,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(json.dumps(result, indent=2))
         return 0
 
-    batch_result = run_batch(sources=sources, jobs=args.jobs, **common_kwargs)
+    batch_result = run_batch(sources=sources, jobs=args.jobs, compare=args.compare, **common_kwargs)
     print(json.dumps(batch_result, indent=2))
     return 0 if batch_result["error_count"] == 0 else 1
 
@@ -456,6 +508,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  unspool init-agent --mcp\n"
             "  unspool inspect \"https://www.youtube.com/watch?v=...\"\n"
             "  unspool \"https://www.instagram.com/reel/...\" --preset reference\n"
+            "  unspool \"https://www.youtube.com/watch?v=...\" --budget 24 --contact-sheet\n"
+            "  unspool \"<url1>\" \"<url2>\" \"<url3>\" --jobs 3 --preset reference --compare\n"
+            "  unspool compare --all --out-dir ./unspool-runs\n"
             "  unspool zoom \"<run_dir>\" --timestamps 0:12,0:34.5\n"
             "  unspool zoom \"<run_dir>\" --range 0:04-0:07 --clip webp --hero\n"
             "  unspool mcp --out-dir ./unspool-runs\n"
@@ -517,6 +572,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_zoom.add_argument("--clip-width", type=int, default=480, help="Width in px for motion clips; 0 = native (default: 480)")
     p_zoom.add_argument("--hero", action="store_true", help="Save directly into hero_frames/ or hero_clips/ (protected by unspool clean)")
     p_zoom.set_defaults(func=cmd_zoom)
+
+    p_compare = sub.add_parser(
+        "compare",
+        help="Compare 2+ unspooled runs side by side into comparison.md + visual comparison_board.jpg",
+    )
+    p_compare.add_argument("targets", nargs="*", help="Two or more run directories to compare")
+    p_compare.add_argument("--all", action="store_true", help="Compare all run directories inside --out-dir")
+    p_compare.add_argument("--out-dir", default="./unspool-runs", help="Base runs directory for --all (default: ./unspool-runs)")
+    p_compare.add_argument("--preset", choices=("tutorial", "reference"), default=None, help="Optionally filter to a single preset")
+    p_compare.add_argument("--out", help="Output path for comparison Markdown (default: <parent>/comparison.md)")
+    p_compare.add_argument("--board", help="Output path for visual comparison board JPEG (default: <parent>/comparison_board.jpg)")
+    p_compare.add_argument("--no-board", action="store_true", help="Skip generating comparison_board.jpg")
+    p_compare.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_compare.set_defaults(func=cmd_compare)
 
     p_clean = sub.add_parser(
         "clean",
