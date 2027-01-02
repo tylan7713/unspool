@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import ipaddress
 import json
 import os
 import platform
@@ -71,6 +72,111 @@ def is_url(value: str) -> bool:
         return False
     parsed = urlparse(value)
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def is_safe_public_url(value: str) -> bool:
+    """Validate an http(s) URL is not targeting loopback, link-local, or private network hosts."""
+    if not is_url(value):
+        return False
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified)
+
+
+def inspect_video(
+    source: str,
+    *,
+    cookies: str | None = None,
+    cookies_from_browser: str | None = None,
+) -> dict:
+    """Zero-download metadata preview for a URL (via yt-dlp --dump-json) or local video file."""
+    if is_url(source):
+        yt_dlp = require_binary("yt-dlp")
+        if cookies and cookies_from_browser:
+            raise UnspoolError("Use either --cookies or --cookies-from-browser, not both.")
+        cmd = [yt_dlp, "--no-playlist", "--dump-json", "--skip-download"]
+        if cookies:
+            cmd.extend(["--cookies", str(Path(cookies).expanduser().resolve())])
+        elif cookies_from_browser:
+            cmd.extend(["--cookies-from-browser", cookies_from_browser])
+        cmd.extend(["--", source])
+        proc = run_cmd(cmd, timeout=30.0)
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:
+            raise UnspoolError(f"yt-dlp returned empty metadata for {source}")
+        info = json.loads(lines[0])
+        manual_langs = sorted((info.get("subtitles") or {}).keys())
+        auto_langs = sorted((info.get("automatic_captions") or {}).keys())
+        duration = round(float(info.get("duration") or 0.0), 2)
+        chapters = extract_chapters(info)
+        heatmap_peaks = extract_heatmap_peaks(info)
+        return {
+            "ok": True,
+            "is_url": True,
+            "source": source,
+            "webpage_url": info.get("webpage_url") or source,
+            "title": info.get("title") or "Untitled Video",
+            "platform": info.get("extractor_key") or info.get("extractor") or "web",
+            "uploader": info.get("uploader") or info.get("channel"),
+            "upload_date": info.get("upload_date"),
+            "duration_seconds": duration,
+            "duration_timestamp": format_time(duration, include_ms=False),
+            "width": info.get("width"),
+            "height": info.get("height"),
+            "source_fps": info.get("fps"),
+            "view_count": info.get("view_count"),
+            "like_count": info.get("like_count"),
+            "has_manual_captions": bool(manual_langs),
+            "manual_caption_langs": manual_langs[:20],
+            "has_auto_captions": bool(auto_langs),
+            "auto_caption_langs": auto_langs[:20],
+            "chapter_count": len(chapters),
+            "chapters": chapters,
+            "heatmap_peaks": heatmap_peaks,
+            "description": (info.get("description") or "")[:1500],
+        }
+
+    video_path = Path(source).expanduser().resolve()
+    if not video_path.is_file():
+        raise UnspoolError(f"Local file not found: {video_path}")
+    ffprobe = require_binary("ffprobe")
+    probe = probe_video(ffprobe, video_path)
+    duration = float(probe.get("duration") or 0.0)
+    sidecars = [
+        p.name
+        for ext in (".vtt", ".srt")
+        for p in sorted(video_path.parent.glob(f"{video_path.stem}*{ext}"))
+        if p.is_file()
+    ]
+    return {
+        "ok": True,
+        "is_url": False,
+        "source": str(video_path),
+        "title": video_path.stem,
+        "platform": "local",
+        "uploader": None,
+        "upload_date": None,
+        "duration_seconds": duration,
+        "duration_timestamp": format_time(duration, include_ms=False),
+        "width": probe.get("width"),
+        "height": probe.get("height"),
+        "source_fps": probe.get("source_fps"),
+        "video_codec": probe.get("video_codec"),
+        "audio_codec": probe.get("audio_codec"),
+        "size_bytes": probe.get("size_bytes"),
+        "has_manual_captions": bool(sidecars),
+        "sidecar_subtitles": sidecars,
+        "has_auto_captions": False,
+        "chapter_count": 0,
+        "chapters": [],
+        "heatmap_peaks": [],
+    }
 
 
 def parse_time(value: str) -> float:

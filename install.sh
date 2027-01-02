@@ -64,7 +64,7 @@ elif command -v python3 >/dev/null 2>&1; then
   "${VENV_DIR}/bin/pip" install --quiet --upgrade "${INSTALL_TARGET}"
   ln -sf "${VENV_DIR}/bin/unspool" "${BIN_DIR}/unspool"
 else
-  echo "Error: Python 3.10+ is required (install via: brew install python)." >&2
+  echo "Error: Python 3.11+ is required (install via: brew install python)." >&2
   exit 1
 fi
 

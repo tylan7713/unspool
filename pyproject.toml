@@ -4,18 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unspool-cli"
-version = "0.5.0"
-description = "Agent-native video eye: unspool YouTube, Instagram, and local videos into clean-shot visuals, creative telemetry (HEX palettes, movie barcode, BPM & beat-sync, motion), upgraded contact sheets, zoom clips, and Markdown."
+version = "0.6.0"
+description = "Agent-native video eye (CLI + Skills + MCP Server): unspool YouTube, Instagram, and local videos into clean-shot visuals, creative telemetry (HEX palettes, movie barcode, BPM & beat-sync, motion), upgraded contact sheets, zoom clips, and Markdown."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "pillow>=10.0.0",
+    "pillow>=13.1.0",
     "numpy>=1.26.0",
+    "mcp>=2.0.0",
 ]
 authors = [{ name = "Tyler Landis" }]
-keywords = ["yt-dlp", "ffmpeg", "markdown", "video", "youtube", "instagram", "ai-agents", "cli", "creative-telemetry"]
+keywords = ["yt-dlp", "ffmpeg", "markdown", "video", "youtube", "instagram", "ai-agents", "mcp", "cli", "creative-telemetry"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -24,7 +25,6 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -60,7 +60,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "S", "B", "UP"]

@@ -1,3 +1,3 @@
-"""unspool: Agent-native video eye for tutorials and creative references."""
+"""unspool: Agent-native video eye (CLI + Skills + Native MCP Server)."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

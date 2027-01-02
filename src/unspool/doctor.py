@@ -51,13 +51,21 @@ def check_yt_dlp_staleness(version_str: str | None, max_age_days: int = 45) -> d
 
 
 def _detect_python_packages() -> dict[str, str | None]:
+    import importlib.metadata
+
     versions: dict[str, str | None] = {}
-    for mod_name, label in (("PIL", "pillow"), ("numpy", "numpy")):
+    for mod_name, dist_name in (("PIL", "pillow"), ("numpy", "numpy"), ("mcp", "mcp")):
         try:
             mod = __import__(mod_name)
-            versions[label] = getattr(mod, "__version__", "installed")
+            ver = getattr(mod, "__version__", None)
+            if not ver:
+                try:
+                    ver = importlib.metadata.version(dist_name)
+                except importlib.metadata.PackageNotFoundError:
+                    ver = "installed"
+            versions[dist_name] = ver
         except ImportError:
-            versions[label] = None
+            versions[dist_name] = None
     return versions
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 from importlib import resources
 from pathlib import Path
 
@@ -114,3 +116,39 @@ def uninstall_agent_skills(
             if path.parent.name == "unspool" and not any(path.parent.iterdir()):
                 path.parent.rmdir()
     return removed
+
+
+def build_mcp_server_config(out_dir: str | Path | None = None) -> dict:
+    """Return a standard MCP `mcpServers` JSON object for running `unspool mcp` over stdio."""
+    command = shutil.which("unspool") or "unspool"
+    args = ["mcp"]
+    if out_dir:
+        args.extend(["--out-dir", str(Path(out_dir).expanduser().resolve())])
+    return {
+        "mcpServers": {
+            "unspool": {
+                "command": command,
+                "args": args,
+            }
+        }
+    }
+
+
+def format_mcp_setup_instructions(out_dir: str | Path | None = None) -> str:
+    """Return human-readable copy-pasteable MCP registration commands & JSON snippets."""
+    cfg = build_mcp_server_config(out_dir)
+    entry = cfg["mcpServers"]["unspool"]
+    cli_args = " ".join(entry["args"])
+    json_block = json.dumps(cfg, indent=2)
+    return "\n".join([
+        "=== unspool MCP Server Configuration ===",
+        "",
+        "1. Claude Code (CLI one-liner):",
+        f"   claude mcp add unspool -- {entry['command']} {cli_args}",
+        "",
+        "2. Claude Desktop / Cursor (~/.cursor/mcp.json) / Antigravity (mcp_config.json):",
+        json_block,
+        "",
+        "Security note: MCP operations (unspool_video, get_contact_sheet, zoom_video,",
+        "extract_clip, get_telemetry, clean_run) are strictly confined to --out-dir.",
+    ])

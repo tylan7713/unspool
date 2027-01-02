@@ -12,7 +12,7 @@ description: >-
   videos).
 license: MIT
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
 ---
 
 # unspool
@@ -38,6 +38,13 @@ natively and need `--transcribe` on uncaptioned videos.
 
 Choose the workflow from the user's intent:
 
+- **Instant zero-download preview (`unspool inspect`):**
+  ```bash
+  unspool inspect "<URL-or-local-path>"
+  ```
+  Preview title, duration, chapters, YouTube Most-Replayed heatmap peaks, and caption availability in `<2s` before committing to a full download.
+- **Native MCP Server (`unspool mcp`):**
+  Run `unspool init-agent --mcp` to connect `unspool mcp` directly to Claude Code, Claude Desktop, Cursor, or Antigravity so agents receive live MCP `ImageContent` (contact sheets, movie barcode, zoomed frames) alongside JSON telemetry.
 - **Tutorial / educational video** (someone explaining how to do something):
   ```bash
   unspool "<URL-or-local-path>" --mode fps --fps 1 --dedup --contact-sheet

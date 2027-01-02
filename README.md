@@ -16,7 +16,7 @@ This single command automatically:
 
 ### Alternative Install Methods
 
-**From PyPI with `uv`, `pipx`, or `pip` (macOS, Linux, Windows — Python 3.10+):**
+**From PyPI with `uv`, `pipx`, or `pip` (macOS, Linux, Windows — Python 3.11+):**
 ```bash
 uv tool install unspool-cli && unspool init-agent
 # or: pipx install unspool-cli && unspool init-agent
@@ -36,8 +36,25 @@ winget install Gyan.FFmpeg
 
 ## Usage
 
+### Native MCP Server (`unspool mcp` — Live Video Eye for AI Agents)
+Connect `unspool` directly to **Claude Code**, **Claude Desktop**, **Cursor**, or **Antigravity** over Model Context Protocol (`stdio`). Every visual tool returns **both** live MCP `ImageContent` (contact sheets, `movie_barcode.jpg`, zoomed full-res frames) **and** structured JSON telemetry:
+
+```bash
+# Print ready-to-use MCP setup commands & JSON config for Claude / Cursor / Antigravity
+unspool init-agent --mcp
+unspool init-agent --mcp-json --mcp-out-dir ~/unspool-runs
+
+# Or start the stdio MCP server directly (all operations confined to --out-dir)
+unspool mcp --out-dir ./unspool-runs
+```
+
+Exposed MCP tools: `inspect_video`, `unspool_video`, `get_contact_sheet`, `zoom_video`, `extract_clip`, `get_telemetry`, and `clean_run`.
+
 ### Reference / Inspiration Videos (Creative Telemetry & Craft Specs)
 ```bash
+# Instant zero-download preview (duration, chapters, YouTube heatmap peaks, captions)
+unspool inspect "https://www.youtube.com/watch?v=..."
+
 # Clean-shot scene extraction + HEX color palettes + movie_barcode.jpg + BPM & cut-on-beat %
 # + per-shot motion intensity + aspect-aware contact sheets with bottom audio waveform strip
 unspool "https://www.instagram.com/reel/..." --preset reference

@@ -8,15 +8,22 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .agents import AGENT_PROMPT, install_agent_skills, known_agent_targets, uninstall_agent_skills
+from .agents import (
+    AGENT_PROMPT,
+    build_mcp_server_config,
+    format_mcp_setup_instructions,
+    install_agent_skills,
+    known_agent_targets,
+    uninstall_agent_skills,
+)
 from .clean import clean_runs
 from .core import run_batch, run_extract
 from .doctor import check_dependencies
-from .media import UnspoolError, expand_playlist, is_url, parse_time
+from .media import UnspoolError, expand_playlist, inspect_video, is_url, parse_time
 from .updater import maybe_print_update_notice, run_update
 from .zoom import parse_shot_list, parse_time_range, run_zoom
 
-SUBCOMMANDS = {"extract", "zoom", "clean", "update", "doctor", "init-agent", "prompt"}
+SUBCOMMANDS = {"extract", "inspect", "zoom", "mcp", "clean", "update", "doctor", "init-agent", "prompt"}
 
 
 def _time_arg(value: str) -> float:
@@ -320,7 +327,38 @@ def cmd_zoom(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_inspect(args: argparse.Namespace) -> int:
+    try:
+        data = inspect_video(
+            args.source,
+            cookies=args.cookies,
+            cookies_from_browser=args.cookies_from_browser,
+        )
+    except UnspoolError as exc:
+        sys.exit(f"Error: {exc}")
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    from .mcp_server import run_mcp_server
+
+    run_mcp_server(
+        out_dir=args.out_dir,
+        allowed_local_dirs=args.allow_local_dir or None,
+    )
+    return 0
+
+
 def cmd_init_agent(args: argparse.Namespace) -> int:
+    if args.mcp_json:
+        print(json.dumps(build_mcp_server_config(args.mcp_out_dir), indent=2))
+        return 0
+
+    if args.mcp:
+        print(format_mcp_setup_instructions(args.mcp_out_dir))
+        return 0
+
     if args.list:
         for row in known_agent_targets():
             status = "installed" if row["installed"] else ("detected" if row["detected"] else "not detected")
@@ -415,9 +453,12 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  unspool doctor\n"
             "  unspool init-agent\n"
+            "  unspool init-agent --mcp\n"
+            "  unspool inspect \"https://www.youtube.com/watch?v=...\"\n"
             "  unspool \"https://www.instagram.com/reel/...\" --preset reference\n"
             "  unspool zoom \"<run_dir>\" --timestamps 0:12,0:34.5\n"
             "  unspool zoom \"<run_dir>\" --range 0:04-0:07 --clip webp --hero\n"
+            "  unspool mcp --out-dir ./unspool-runs\n"
             "  unspool clean --all\n"
             "  unspool update"
         ),
@@ -430,6 +471,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_extract = sub.add_parser("extract", help="Download one or more videos and extract frames/telemetry/Markdown")
     add_extract_args(p_extract)
     p_extract.set_defaults(func=cmd_extract)
+
+    p_inspect = sub.add_parser(
+        "inspect",
+        help="Zero-download preview of a URL or local video (duration, chapters, YouTube heatmap, captions)",
+    )
+    p_inspect.add_argument("source", help="YouTube/Instagram/web URL or local video path")
+    p_inspect.add_argument("--cookies", help="Path to Netscape cookies.txt for login-gated videos")
+    p_inspect.add_argument("--cookies-from-browser", help="Browser for yt-dlp cookies (chrome, safari, firefox, brave, edge)")
+    p_inspect.set_defaults(func=cmd_inspect)
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run the native Model Context Protocol (MCP) stdio server returning live ImageContent & JSON telemetry",
+    )
+    p_mcp.add_argument(
+        "--out-dir",
+        default="./unspool-runs",
+        help="Confined root directory for MCP video runs, zooms, and cleanup (default: ./unspool-runs)",
+    )
+    p_mcp.add_argument(
+        "--allow-local-dir",
+        action="append",
+        default=[],
+        help="Additional local directory allowed as a video source in MCP mode (repeatable)",
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
 
     p_zoom = sub.add_parser(
         "zoom",
@@ -476,6 +543,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--all", action="store_true", help="Install into every supported agent directory, even if not yet created")
     p_init.add_argument("--list", action="store_true", help="List all supported agent skill locations and installation status")
     p_init.add_argument("--uninstall", action="store_true", help="Remove installed unspool SKILL.md files")
+    p_init.add_argument("--mcp", action="store_true", help="Print MCP server setup instructions for Claude Code, Claude Desktop, Cursor, and Antigravity")
+    p_init.add_argument("--mcp-json", action="store_true", help="Print raw mcpServers JSON snippet for `unspool mcp`")
+    p_init.add_argument("--mcp-out-dir", default=None, help="Optional --out-dir to bake into the generated MCP config")
     p_init.set_defaults(func=cmd_init_agent)
 
     p_prompt = sub.add_parser("prompt", help="Print a copy-pasteable instruction block for any AI agent")
@@ -500,6 +570,6 @@ def main(argv: list[str] | None = None) -> None:
         parser.print_help()
         sys.exit(0)
     code = args.func(args)
-    if args.command != "update":
+    if args.command not in ("update", "mcp"):
         maybe_print_update_notice()
     sys.exit(code)
