@@ -67,4 +67,5 @@ jobs:
       - name: Audit runtime dependencies for known CVEs
         run: |
           python -c "import pathlib, tomllib; print('\n'.join(tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']['dependencies']))" > /tmp/runtime-deps.txt
-          pip-audit -r /tmp/runtime-deps.txt --strict
+          # CVE-2026-137940: Pillow 13.0.0 ImageMath INT32_MIN/-1 DoS (no PyPI fix version yet; unspool never uses ImageMath). Remove once Pillow 13.1.0 is on PyPI.
+          pip-audit -r /tmp/runtime-deps.txt --strict --ignore-vuln CVE-2026-137940
