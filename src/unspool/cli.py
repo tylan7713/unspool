@@ -8,20 +8,15 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import (
-    UnspoolError,
-    check_dependencies,
-    clean_runs,
-    expand_playlist,
-    is_url,
-    parse_time,
-    run_batch,
-    run_extract,
-)
-from .skill_template import AGENT_PROMPT, SKILL_MD
+from .agents import AGENT_PROMPT, install_agent_skills, known_agent_targets, uninstall_agent_skills
+from .clean import clean_runs
+from .core import run_batch, run_extract
+from .doctor import check_dependencies
+from .media import UnspoolError, expand_playlist, is_url, parse_time
 from .updater import maybe_print_update_notice, run_update
+from .zoom import parse_shot_list, parse_time_range, run_zoom
 
-SUBCOMMANDS = {"extract", "clean", "update", "doctor", "init-agent", "prompt"}
+SUBCOMMANDS = {"extract", "zoom", "clean", "update", "doctor", "init-agent", "prompt"}
 
 
 def _time_arg(value: str) -> float:
@@ -36,6 +31,20 @@ def _timestamps_arg(value: str) -> list[float]:
     if not parts:
         raise argparse.ArgumentTypeError("--timestamps requires at least one timestamp (e.g. 0:12,0:34.5,1:08)")
     return [_time_arg(p) for p in parts]
+
+
+def _shots_arg(value: str) -> list[int]:
+    try:
+        return parse_shot_list(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _range_arg(value: str) -> tuple[float, float]:
+    try:
+        return parse_time_range(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _grid_arg(value: str) -> tuple[int, int]:
@@ -78,13 +87,13 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         "--preset",
         choices=("tutorial", "reference"),
         default="tutorial",
-        help="Workflow preset: 'tutorial' (default) or 'reference' (defaults to --mode scene --contact-sheet + pacing stats)",
+        help="Workflow preset: 'tutorial' (default) or 'reference' (clean-shot scene cuts + creative telemetry + waveform contact sheets)",
     )
     parser.add_argument(
         "--mode",
         choices=("all", "fps", "scene", "keyframes"),
         default=None,
-        help="Frame mode: 'all' (every frame), 'fps' (fixed rate), 'scene' (visual cuts + pacing stats), or 'keyframes' (ultra-fast I-frames)",
+        help="Frame mode: 'all' (every frame), 'fps' (fixed rate), 'scene' (visual cuts + pacing), or 'keyframes' (ultra-fast I-frames)",
     )
     parser.add_argument("--fps", type=float, default=1.0, help="Frames/sec for --mode fps (default: 1.0)")
     parser.add_argument(
@@ -92,6 +101,18 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=0.25,
         help="Scene threshold 0..1 for --mode scene (default: 0.25)",
+    )
+    parser.add_argument(
+        "--shot-frame",
+        choices=("sharpest", "midpoint", "cut"),
+        default="sharpest",
+        help="Which frame represents each shot in --mode scene (default: sharpest)",
+    )
+    parser.add_argument(
+        "--telemetry",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable creative telemetry (HEX palettes, movie_barcode.jpg, BPM & beat-sync, motion; default: on for --preset reference)",
     )
     parser.add_argument(
         "--timestamps",
@@ -133,13 +154,25 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--contact-sheet",
         action="store_true",
-        help="Generate tiled contact sheet JPEGs with `#NNNN MM:SS` timestamp badges",
+        help="Generate upgraded contact sheets with timestamp badges, shot metadata, color swatches & waveform strip",
     )
     parser.add_argument(
         "--sheet-grid",
         type=_grid_arg,
-        default=(4, 4),
-        help="Contact sheet grid COLSxROWS (default: 4x4)",
+        default=None,
+        help="Contact sheet grid COLSxROWS (default: auto aspect-aware, e.g. 5x2 for 9:16 Reels, 4x4 for 16:9)",
+    )
+    parser.add_argument(
+        "--tile-width",
+        type=int,
+        default=384,
+        help="Contact sheet tile width in px (default: 384)",
+    )
+    parser.add_argument(
+        "--sheet-format",
+        choices=("jpg", "webp"),
+        default="jpg",
+        help="Contact sheet image format: jpg or webp (default: jpg)",
     )
     parser.add_argument("--no-frames", action="store_true", help="Skip frame extraction")
     parser.add_argument(
@@ -152,8 +185,8 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         nargs="?",
         const="auto",
         default="off",
-        choices=("off", "auto", "mlx_whisper", "whisper", "whisper-cli"),
-        help="Run a local Whisper binary when captions are missing (auto-detects mlx_whisper, whisper, whisper-cli)",
+        choices=("off", "auto", "mlx_whisper", "parakeet-mlx", "whisper", "whisper-cli", "whisper-cpp"),
+        help="Run a local ASR binary when captions are missing (auto-detects mlx_whisper, parakeet-mlx, whisper, whisper-cli)",
     )
     parser.add_argument("--sub-langs", default="en.*,en", help="Subtitle languages for yt-dlp (default: en.*,en)")
     parser.add_argument("--cookies", help="Path to Netscape cookies.txt for login-gated videos")
@@ -199,6 +232,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"Missing dependencies: {', '.join(report['missing'])}")
             print(f"Install with: {report['install_hints'].get('recommended')}")
+
+        pkgs = report.get("packages") or {}
+        if pkgs:
+            pkg_line = ", ".join(f"{k}={v or 'missing'}" for k, v in pkgs.items())
+            print(f"Python packages: {pkg_line}")
+
+        js_rt = report.get("js_runtimes") or {}
+        if js_rt:
+            print("JS runtimes (YouTube yt-dlp challenges):")
+            for name, info in js_rt.items():
+                print(f"  - {name}: {info['path']} ({info['version']})")
+        elif report.get("js_runtime_warning"):
+            print(f"Warning: {report['js_runtime_warning']}")
+
+        stale = report.get("yt_dlp_staleness") or {}
+        if stale.get("stale"):
+            print(
+                f"Note: yt-dlp release {stale['release_date']} is {stale['age_days']} days old; "
+                "consider running `brew upgrade yt-dlp` or `yt-dlp -U`."
+            )
+
         transcribers = report.get("optional_transcribers") or {}
         if transcribers:
             print("Optional local transcribers:")
@@ -219,7 +273,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
     if not targets:
         sys.exit("Error: Pass one or more run directories, or use --all (with optional --out-dir).")
     try:
-        result = clean_runs(targets, dry_run=args.dry_run)
+        result = clean_runs(targets, dry_run=args.dry_run, force=args.force)
     except UnspoolError as exc:
         sys.exit(f"Error: {exc}")
     if args.json:
@@ -233,21 +287,61 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_init_agent(args: argparse.Namespace) -> int:
-    targets: list[Path] = []
-    if args.target:
-        targets.append(Path(args.target).expanduser().resolve() / "SKILL.md")
-    elif args.project:
-        targets.append(Path.cwd() / ".agents" / "skills" / "unspool" / "SKILL.md")
-    else:
-        home = Path.home()
-        targets.append(home / ".agents" / "skills" / "unspool" / "SKILL.md")
-        if (home / ".claude").is_dir():
-            targets.append(home / ".claude" / "skills" / "unspool" / "SKILL.md")
+def cmd_zoom(args: argparse.Namespace) -> int:
+    start_s = args.start
+    end_s = args.end
+    if args.range is not None:
+        if start_s is not None or end_s is not None:
+            sys.exit("Error: Use either --range START-END or --start/--end, not both.")
+        start_s, end_s = args.range
 
-    for target in targets:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(SKILL_MD, encoding="utf-8")
+    shot_nums: list[int] = list(args.shots or [])
+    if args.shot is not None and args.shot not in shot_nums:
+        shot_nums.append(args.shot)
+
+    try:
+        result = run_zoom(
+            args.run_dir,
+            timestamps=args.timestamps,
+            shots=shot_nums or None,
+            start=start_s,
+            end=end_s,
+            fps=args.fps,
+            all_frames=args.all_frames,
+            width=args.width,
+            clip_format=args.clip,
+            clip_fps=args.clip_fps,
+            clip_width=args.clip_width,
+            hero=args.hero,
+        )
+    except UnspoolError as exc:
+        sys.exit(f"Error: {exc}")
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def cmd_init_agent(args: argparse.Namespace) -> int:
+    if args.list:
+        for row in known_agent_targets():
+            status = "installed" if row["installed"] else ("detected" if row["detected"] else "not detected")
+            print(f"[{status:12}] {row['label']} -> {row['skill_path']}")
+        return 0
+
+    if args.uninstall:
+        removed = uninstall_agent_skills(project=args.project, target=args.target)
+        if not removed:
+            print("No installed unspool agent skills found to remove.")
+        else:
+            for p in removed:
+                print(f"Removed agent skill -> {p}")
+        return 0
+
+    written = install_agent_skills(
+        project=args.project,
+        target=args.target,
+        install_all=args.all,
+    )
+    for target in written:
         print(f"Installed agent skill -> {target}")
     return 0
 
@@ -271,6 +365,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         mode=resolved_mode,
         fps=args.fps,
         scene_threshold=args.scene_threshold,
+        shot_frame=args.shot_frame,
+        telemetry=args.telemetry,
         max_frames=args.max_frames,
         width=args.width,
         max_height=args.max_height,
@@ -284,6 +380,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         save_clip=args.save_clip,
         contact_sheet=resolved_contact_sheet,
         sheet_grid=args.sheet_grid,
+        tile_width=args.tile_width,
+        sheet_format=args.sheet_format,
         no_frames=args.no_frames,
         audio=args.audio,
         sub_langs=args.sub_langs,
@@ -308,8 +406,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="unspool",
         description=(
-            "Unspool YouTube, Instagram, and local videos in parallel via yt-dlp + ffmpeg into "
-            "frame-by-frame visuals, timestamped contact sheets, captions, audio, and clean Markdown."
+            "Agent-native video eye: unspool YouTube, Instagram, and local videos into "
+            "clean-shot visuals, creative telemetry (HEX palettes, movie barcode, BPM & beat-sync, "
+            "motion), upgraded waveform contact sheets, zoom clips, and Markdown."
         ),
         epilog=(
             "Shorthand: `unspool <URL1> [URL2 ...] [extract options]` runs `extract` directly.\n"
@@ -317,8 +416,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  unspool doctor\n"
             "  unspool init-agent\n"
             "  unspool \"https://www.instagram.com/reel/...\" --preset reference\n"
-            "  unspool \"<url>\" --mode fps --fps 1 --dedup --contact-sheet\n"
-            "  unspool \"<run_dir>/video.mp4\" --timestamps 0:12,0:34.5,1:08 --width 0\n"
+            "  unspool zoom \"<run_dir>\" --timestamps 0:12,0:34.5\n"
+            "  unspool zoom \"<run_dir>\" --range 0:04-0:07 --clip webp --hero\n"
             "  unspool clean --all\n"
             "  unspool update"
         ),
@@ -328,39 +427,63 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command")
 
-    p_extract = sub.add_parser("extract", help="Download one or more videos and extract frames/audio/Markdown")
+    p_extract = sub.add_parser("extract", help="Download one or more videos and extract frames/telemetry/Markdown")
     add_extract_args(p_extract)
     p_extract.set_defaults(func=cmd_extract)
 
+    p_zoom = sub.add_parser(
+        "zoom",
+        help="Inspect exact timestamps, shots, dense transition frames, or looping WebP/GIF/MP4 clips inside an existing run",
+    )
+    p_zoom.add_argument("run_dir", help="Existing unspool run directory")
+    p_zoom.add_argument("--timestamps", type=_timestamps_arg, help="Comma-separated timestamps (e.g. 0:12,0:34.5,1:08)")
+    p_zoom.add_argument("--shot", type=int, help="Single 1-based shot number from summary.json")
+    p_zoom.add_argument("--shots", type=_shots_arg, help="Comma-separated 1-based shot numbers (e.g. 2,5,8)")
+    p_zoom.add_argument("--range", type=_range_arg, help="Time range START-END (e.g. 0:04-0:07)")
+    p_zoom.add_argument("--start", type=_time_arg, help="Range start time (SS, MM:SS, or HH:MM:SS)")
+    p_zoom.add_argument("--end", type=_time_arg, help="Range end time (SS, MM:SS, or HH:MM:SS)")
+    p_zoom.add_argument("--fps", type=float, default=None, help="Extract dense frames across the range/shot at this FPS")
+    p_zoom.add_argument("--all-frames", action="store_true", help="Extract every decoded frame across the range/shot")
+    p_zoom.add_argument("--width", type=int, default=0, help="Frame width in px; 0 keeps full native resolution (default: 0)")
+    p_zoom.add_argument("--clip", choices=("webp", "gif", "mp4"), default=None, help="Export a looping motion clip")
+    p_zoom.add_argument("--clip-fps", type=float, default=15.0, help="Framerate for animated WebP/GIF clips (default: 15)")
+    p_zoom.add_argument("--clip-width", type=int, default=480, help="Width in px for motion clips; 0 = native (default: 480)")
+    p_zoom.add_argument("--hero", action="store_true", help="Save directly into hero_frames/ or hero_clips/ (protected by unspool clean)")
+    p_zoom.set_defaults(func=cmd_zoom)
+
     p_clean = sub.add_parser(
         "clean",
-        help="Remove raw video/audio/frames while protecting training.md, reference.md, and hero_frames/",
+        help="Remove raw media while protecting training.md, reference.md, hero_frames/, hero_clips/, and movie_barcode.jpg",
     )
     p_clean.add_argument("targets", nargs="*", help="One or more run directories to clean")
     p_clean.add_argument("--all", action="store_true", help="Clean every run directory inside --out-dir")
     p_clean.add_argument("--out-dir", default="./unspool-runs", help="Base runs directory for --all (default: ./unspool-runs)")
     p_clean.add_argument("--dry-run", action="store_true", help="Report what would be removed without deleting")
+    p_clean.add_argument("--force", action="store_true", help="Allow cleaning directories lacking an unspool run marker")
     p_clean.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_clean.set_defaults(func=cmd_clean)
 
-    p_doctor = sub.add_parser("doctor", help="Check yt-dlp, ffmpeg, ffprobe, and optional local Whisper binaries")
+    p_doctor = sub.add_parser("doctor", help="Check yt-dlp, ffmpeg, ffprobe, JS runtimes (Deno), Python deps, and local ASR binaries")
     p_doctor.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_doctor.set_defaults(func=cmd_doctor)
 
     p_init = sub.add_parser(
         "init-agent",
-        help="Install the unspool Agent Skill into ~/.agents/skills/ (and ~/.claude/skills/)",
+        help="Install or manage the unspool Agent Skill across Antigravity, Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode, and Copilot",
     )
     p_init.add_argument("--project", action="store_true", help="Install into ./.agents/skills/ in current project")
     p_init.add_argument("--target", help="Custom directory in which to write SKILL.md")
+    p_init.add_argument("--all", action="store_true", help="Install into every supported agent directory, even if not yet created")
+    p_init.add_argument("--list", action="store_true", help="List all supported agent skill locations and installation status")
+    p_init.add_argument("--uninstall", action="store_true", help="Remove installed unspool SKILL.md files")
     p_init.set_defaults(func=cmd_init_agent)
 
     p_prompt = sub.add_parser("prompt", help="Print a copy-pasteable instruction block for any AI agent")
     p_prompt.set_defaults(func=cmd_prompt)
 
-    p_update = sub.add_parser("update", help="Upgrade unspool from GitHub and refresh installed AI agent skills")
+    p_update = sub.add_parser("update", help="Upgrade unspool from PyPI (or --repo) and refresh installed AI agent skills")
     p_update.add_argument("--check", action="store_true", help="Check if a newer release exists without installing")
-    p_update.add_argument("--repo", help="Override GitHub repository URL")
+    p_update.add_argument("--repo", help="Override with a GitHub repository URL")
     p_update.set_defaults(func=cmd_update)
 
     return parser

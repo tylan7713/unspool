@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="${UNSPOOL_REPO:-https://github.com/tylan7713/unspool.git}"
+REPO_URL="${UNSPOOL_REPO:-}"
+PACKAGE_NAME="unspool-cli"
 BIN_DIR="${HOME}/.local/bin"
 VENV_DIR="${HOME}/.local/share/unspool/venv"
 ORIG_PATH="${PATH}"
@@ -41,7 +42,11 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   fi
 fi
 if [ -z "${INSTALL_TARGET}" ]; then
-  INSTALL_TARGET="git+${REPO_URL}"
+  if [ -n "${REPO_URL}" ]; then
+    INSTALL_TARGET="git+${REPO_URL}"
+  else
+    INSTALL_TARGET="${PACKAGE_NAME}"
+  fi
 fi
 
 # 3. Install CLI cleanly without tripping macOS PEP 668 externally-managed Python
@@ -59,7 +64,7 @@ elif command -v python3 >/dev/null 2>&1; then
   "${VENV_DIR}/bin/pip" install --quiet --upgrade "${INSTALL_TARGET}"
   ln -sf "${VENV_DIR}/bin/unspool" "${BIN_DIR}/unspool"
 else
-  echo "Error: Python 3.9+ is required (install via: brew install python)." >&2
+  echo "Error: Python 3.10+ is required (install via: brew install python)." >&2
   exit 1
 fi
 
