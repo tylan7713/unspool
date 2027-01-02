@@ -51,7 +51,7 @@ def fetch_latest_pypi_version(pypi_url: str = DEFAULT_PYPI_API, timeout: float =
         safe_url = _validate_https_url(pypi_url, "PyPI URL")
     except ValueError:
         return None
-    req = urllib.request.Request(
+    req = urllib.request.Request(  # noqa: S310
         safe_url,
         headers={"Accept": "application/json", "User-Agent": f"unspool/{__version__}"},
     )
@@ -70,7 +70,7 @@ def fetch_latest_github_version(tags_url: str = DEFAULT_TAGS_API, timeout: float
         safe_url = _validate_https_url(tags_url, "GitHub tags URL")
     except ValueError:
         return None
-    req = urllib.request.Request(
+    req = urllib.request.Request(  # noqa: S310
         safe_url,
         headers={"Accept": "application/vnd.github+json", "User-Agent": f"unspool/{__version__}"},
     )
