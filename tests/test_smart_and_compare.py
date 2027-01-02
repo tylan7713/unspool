@@ -61,6 +61,31 @@ def test_select_budgeted_shots_anchors_chapters_heatmap_and_gaps() -> None:
     assert starts == sorted(starts)
 
 
+def test_smart_budget_anchors_hook_frame_inside_opening_5s() -> None:
+    # 60s stream where first chapter doesn't start until t=30s and t=22s has high checkerboard sharpness
+    n = 60
+    ts = np.arange(n, dtype=np.float64) + 0.5
+    frames = np.full((n, 32, 32, 3), 80, dtype=np.uint8)
+    # Give t=22s razor-sharp checkerboard contrast inside the 0..30s opening interval
+    checker = np.indices((32, 32)).sum(axis=0) % 2
+    frames[22] = np.where(checker[..., None] == 0, 240, 10).astype(np.uint8)
+    frames[30:] = [40, 120, 200]
+
+    plan = select_budgeted_shots(
+        ts,
+        frames,
+        budget=6,
+        span_start=0.0,
+        span_end=60.0,
+        chapters=[
+            {"index": 1, "title": "Intro", "start_seconds": 0.0, "end_seconds": 30.0},
+            {"index": 2, "title": "Main", "start_seconds": 30.0, "end_seconds": 60.0},
+        ],
+    )
+    assert plan[0]["selection_reason"] == "hook"
+    assert plan[0]["selected_seconds"] <= 5.0
+
+
 def test_smart_budget_pipeline_tight_and_generous_budgets(
     synthetic_reference_video: Path,
     tmp_path: Path,

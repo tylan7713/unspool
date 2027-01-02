@@ -69,6 +69,7 @@ from .media import (
     parse_time,
     probe_video,
     require_binary,
+    resolve_display_title,
     run_cmd,
     trim_clip,
     yaml_escape,
@@ -159,6 +160,7 @@ def run_extract(
     video_path: Path | None = None
     cache_hit = False
     cached_from: str | None = None
+    subtitle_warning: str | None = None
     db_path_resolved = Path(library_db).expanduser().resolve() if library_db else None
     try:
         if is_url(source):
@@ -200,6 +202,7 @@ def run_extract(
                 was_sliced = dl["was_sliced"]
                 is_carousel = dl["carousel"]
                 carousel_items = dl["carousel_items"]
+                subtitle_warning = dl.get("subtitle_warning")
         else:
             local_src = Path(source).expanduser().resolve()
             if local_src.is_dir():
@@ -258,7 +261,7 @@ def run_extract(
             )
         total_dur = round(sum(float(s.get("duration_seconds") or 1.0) for s in carousel_slides), 2)
         metadata = {
-            "title": info.get("title") or Path(source).name,
+            "title": resolve_display_title(info, Path(source).name),
             "uploader": info.get("uploader") or info.get("channel"),
             "platform": info.get("extractor_key") or info.get("extractor") or "local",
             "upload_date": info.get("upload_date"),
@@ -371,25 +374,29 @@ def run_extract(
     cues: list[dict] = []
     transcript_path: Path | None = None
     transcript_source: str | None = None
-    transcription_note: str | None = None
+    transcription_note: str | None = subtitle_warning
     sub_path, caption_kind = select_best_subtitle(run_dir, video_path=video_path, info=info)
     if sub_path is not None:
         raw_cues = parse_subtitle_cues(sub_path)
         transcript_path = run_dir / "transcript.txt"
         cues = write_transcript(raw_cues, transcript_path, start, end)
         transcript_source = caption_kind or "captions"
+        transcription_note = None
 
     audio_path: Path | None = None
     if (audio or not cues or transcribe != "off") and probe.get("audio_codec"):
         audio_path = extract_audio(ffmpeg, video_path, run_dir / "audio.mp3", local_start, local_end, ffmpeg_threads)
 
     if not cues and audio_path is not None and transcribe != "off":
-        asr_vtt, used_backend, transcription_note = transcribe_audio_local(audio_path, run_dir, backend=transcribe)
+        asr_vtt, used_backend, asr_note = transcribe_audio_local(audio_path, run_dir, backend=transcribe)
         if asr_vtt is not None:
             raw_cues = parse_subtitle_cues(asr_vtt)
             transcript_path = run_dir / "transcript.txt"
             cues = write_transcript(raw_cues, transcript_path, start, end)
             transcript_source = used_backend
+            transcription_note = asr_note
+        elif asr_note:
+            transcription_note = f"{subtitle_warning} {asr_note}" if subtitle_warning else asr_note
 
     effective_mode = "timestamps" if timestamps else ("smart" if (budget > 0 or mode == "smart") else mode)
 
@@ -549,7 +556,7 @@ def run_extract(
         )
 
     metadata = {
-        "title": info.get("title") or video_path.stem,
+        "title": resolve_display_title(info, video_path.stem),
         "uploader": info.get("uploader") or info.get("channel"),
         "platform": info.get("extractor_key") or info.get("extractor") or "local",
         "upload_date": info.get("upload_date"),
@@ -751,6 +758,7 @@ __all__ = [
     "probe_video",
     "render_movie_barcode",
     "require_binary",
+    "resolve_display_title",
     "run_batch",
     "run_cmd",
     "run_extract",

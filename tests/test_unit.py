@@ -6,9 +6,19 @@ from pathlib import Path
 
 import pytest
 
+from unspool import media as media_mod
 from unspool.agents import install_agent_skills, load_skill_md, uninstall_agent_skills
 from unspool.doctor import check_dependencies, check_yt_dlp_staleness
-from unspool.media import extract_chapters, extract_heatmap_peaks, format_time, parse_time
+from unspool.media import (
+    UnspoolError,
+    download_media,
+    extract_chapters,
+    extract_heatmap_peaks,
+    format_time,
+    make_run_dir,
+    parse_time,
+    resolve_display_title,
+)
 from unspool.sheets import choose_sheet_grid
 from unspool.transcript import parse_subtitle_cues, select_best_subtitle
 from unspool.updater import is_newer, parse_version
@@ -142,3 +152,71 @@ def test_doctor_and_updater_helpers() -> None:
     assert parse_version("v0.5.0") == (0, 5, 0)
     assert is_newer("0.5.0", "0.4.2") is True
     assert is_newer("0.4.2", "0.5.0") is False
+
+
+def test_youtube_slugs_and_instagram_display_titles(tmp_path: Path) -> None:
+    d_watch = make_run_dir(tmp_path, "https://www.youtube.com/watch?v=HE4rLEQpiXY&t=12")
+    d_short = make_run_dir(tmp_path, "https://youtu.be/8pMUkEbAM7g?si=abc")
+    d_shorts = make_run_dir(tmp_path, "https://www.youtube.com/shorts/SfX43uIubj4")
+    d_ig = make_run_dir(tmp_path, "https://www.instagram.com/reel/DABHlSOASqt/")
+    assert d_watch.name.endswith("_yt_HE4rLEQpiXY")
+    assert d_short.name.endswith("_yt_8pMUkEbAM7g")
+    assert d_shorts.name.endswith("_yt_SfX43uIubj4")
+    assert d_ig.name.endswith("_reel_DABHlSOASqt")
+
+    assert (
+        resolve_display_title({
+            "title": "Video by zanderwhitehurst",
+            "description": "#uidesign #ux\nStop designing custom icons\n\nMore details...",
+        })
+        == "Stop designing custom icons (@zanderwhitehurst)"
+    )
+    assert (
+        resolve_display_title({
+            "title": "Video by figma",
+            "description": "A" * 90,
+        })
+        == f"{'A' * 69}... (@figma)"
+    )
+    assert resolve_display_title({"title": "Video by uiadrian", "description": "#figma #ui"}) == "Video by uiadrian"
+    assert resolve_display_title({"title": "4 UI Design Hacks", "description": "Other line"}) == "4 UI Design Hacks"
+
+
+def test_download_media_recovers_from_subtitle_429(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_dir = tmp_path / "run_sub429"
+    run_dir.mkdir()
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], timeout: float | None = None):
+        calls.append(cmd)
+        if "--write-subs" in cmd:
+            raise UnspoolError(
+                "Command failed (1): yt-dlp\n"
+                "ERROR: Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests"
+            )
+        (run_dir / "video.mp4").write_bytes(b"fake-mp4")
+        (run_dir / "video.info.json").write_text('{"title": "Recovered Video"}', encoding="utf-8")
+        return None
+
+    monkeypatch.setattr(media_mod, "run_cmd", fake_run_cmd)
+    res = download_media(
+        "yt-dlp",
+        "https://www.youtube.com/watch?v=EcbgbKtOELY",
+        run_dir,
+        "en.*,en",
+        720,
+        False,
+        8,
+        None,
+        None,
+    )
+    assert len(calls) == 2
+    assert "--write-subs" in calls[0]
+    assert "--write-subs" not in calls[1]
+    assert res["video_path"] == run_dir / "video.mp4"
+    assert res["info"]["title"] == "Recovered Video"
+    assert res["subtitle_warning"] is not None
+    assert "429" in res["subtitle_warning"]

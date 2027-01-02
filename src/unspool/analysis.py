@@ -279,8 +279,16 @@ def select_budgeted_shots(
         shot_bounds.append((round(s_start, 3), round(s_end, 3)))
         reasons.append(reason)
 
+    # Keep the opening "hook" frame anchored inside the actual opening hook window (first 5s)
+    # so long intros before the first chapter/cut don't drift frame #0001 to 00:20+ or 00:58+.
+    visual_bounds = [
+        (s_start, round(min(s_end, s_start + 5.0), 3))
+        if (idx == 0 and reason == "hook" and (s_end - s_start) > 6.0)
+        else (s_start, s_end)
+        for idx, ((s_start, s_end), reason) in enumerate(zip(shot_bounds, reasons, strict=True))
+    ]
     visual_metrics = analyze_shots_visual(
-        shot_bounds,
+        visual_bounds,
         sample_timestamps,
         sample_frames,
         shot_frame_mode="sharpest",

@@ -11,7 +11,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .markdown import sanitize_untrusted_text
-from .media import UnspoolError, format_time, yaml_escape
+from .media import UnspoolError, format_time, resolve_display_title, yaml_escape
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -153,7 +153,7 @@ def _extract_run_metrics(run_dir: Path) -> dict:
     return {
         "run_dir": str(resolved),
         "run_name": resolved.name,
-        "title": sanitize_untrusted_text(meta.get("title") or resolved.name, single_line=True),
+        "title": sanitize_untrusted_text(resolve_display_title(meta, resolved.name), single_line=True),
         "preset": summary.get("preset") or "tutorial",
         "platform": sanitize_untrusted_text(meta.get("platform") or "local", single_line=True),
         "creator": sanitize_untrusted_text(meta.get("uploader") or "", single_line=True) or None,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -10,10 +11,21 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
 from .media import ensure_path
+
+_VISION_COMPILE_LOCK = threading.Lock()
+_VISION_EXEC_LOCK = threading.Lock()
 
 URL_RE = re.compile(r"\bhttps?://[^\s<>\"')\]}]+", re.IGNORECASE)
 
@@ -49,15 +61,22 @@ var results: [String: [String]] = [:]
 var errors: [String: String] = [:]
 
 for path in paths {
-    let url = URL(fileURLWithPath: path)
-    do {
-        results[path] = try recognize(url: url, cpuOnly: false)
-    } catch {
-        do {
-            results[path] = try recognize(url: url, cpuOnly: true)
-        } catch let cpuErr {
+    autoreleasepool {
+        guard FileManager.default.fileExists(atPath: path) else {
             results[path] = []
-            errors[path] = "\(cpuErr)"
+            errors[path] = "File not found: \(path)"
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        do {
+            results[path] = try recognize(url: url, cpuOnly: false)
+        } catch {
+            do {
+                results[path] = try recognize(url: url, cpuOnly: true)
+            } catch let cpuErr {
+                results[path] = []
+                errors[path] = "\(cpuErr)"
+            }
         }
     }
 }
@@ -81,8 +100,33 @@ def detect_ocr_backends() -> dict[str, str]:
     return found
 
 
+@contextlib.contextmanager
+def _advisory_file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process POSIX advisory lock (best-effort no-op on Windows or read-only dirs)."""
+    if fcntl is None:
+        yield
+        return
+    fh = None
+    try:
+        fh = lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+        fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                fh.close()
+
+
 def _get_or_compile_vision_binary(swiftc: str) -> tuple[Path | None, str | None]:
-    """Compile and cache the tiny Apple Vision OCR binary once so repeated runs execute in <0.2s."""
+    """Compile and cache the tiny Apple Vision OCR binary once so repeated runs execute cleanly."""
     digest = hashlib.sha256(VISION_SWIFT_SOURCE.encode("utf-8")).hexdigest()[:12]
     cache_candidates = [
         Path.home() / ".cache" / "unspool" / "ocr",
@@ -92,7 +136,7 @@ def _get_or_compile_vision_binary(swiftc: str) -> tuple[Path | None, str | None]
     for cand in cache_candidates:
         try:
             cand.mkdir(parents=True, exist_ok=True)
-            probe = cand / ".write_test"
+            probe = cand / f".write_test_{uuid.uuid4().hex[:8]}"
             probe.write_text("ok", encoding="utf-8")
             probe.unlink(missing_ok=True)
             work_dir = cand
@@ -107,39 +151,47 @@ def _get_or_compile_vision_binary(swiftc: str) -> tuple[Path | None, str | None]
     if bin_path.is_file() and os.access(bin_path, os.X_OK):
         return bin_path, None
 
-    src_path = work_dir / f"vision_ocr_{digest}.swift"
-    mod_cache = work_dir / "swift_modcache"
-    mod_cache.mkdir(parents=True, exist_ok=True)
-    src_path.write_text(VISION_SWIFT_SOURCE, encoding="utf-8")
+    with _VISION_COMPILE_LOCK, _advisory_file_lock(work_dir / f".compile_{digest}.lock"):
+        # Re-check inside lock in case a sibling thread or process just finished compiling it
+        if bin_path.is_file() and os.access(bin_path, os.X_OK):
+            return bin_path, None
 
-    env = {
-        **os.environ,
-        "CLANG_MODULE_CACHE_PATH": str(mod_cache),
-        "SWIFT_MODULECACHE_PATH": str(mod_cache),
-    }
-    tmp_bin = work_dir / f"vision_ocr_{digest}.tmp.{os.getpid()}"
-    try:
-        proc = subprocess.run(
-            [swiftc, "-O", "-module-cache-path", str(mod_cache), str(src_path), "-o", str(tmp_bin)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            timeout=90,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        tmp_bin.unlink(missing_ok=True)
-        return None, f"Failed compiling macOS Vision OCR helper: {exc}"
+        token = uuid.uuid4().hex[:10]
+        src_path = work_dir / f"vision_ocr_{digest}.{token}.swift"
+        tmp_bin = work_dir / f"vision_ocr_{digest}.{token}.tmp"
+        mod_cache = work_dir / "swift_modcache"
+        mod_cache.mkdir(parents=True, exist_ok=True)
 
-    if proc.returncode != 0 or not tmp_bin.is_file():
-        tmp_bin.unlink(missing_ok=True)
-        err = (proc.stderr or proc.stdout or "").strip().splitlines()
-        tail = err[-1] if err else f"exit {proc.returncode}"
-        return None, f"swiftc failed compiling Vision OCR helper: {tail}"
+        env = {
+            **os.environ,
+            "CLANG_MODULE_CACHE_PATH": str(mod_cache),
+            "SWIFT_MODULECACHE_PATH": str(mod_cache),
+        }
+        try:
+            src_path.write_text(VISION_SWIFT_SOURCE, encoding="utf-8")
+            proc = subprocess.run(
+                [swiftc, "-O", "-module-cache-path", str(mod_cache), str(src_path), "-o", str(tmp_bin)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=90,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            tmp_bin.unlink(missing_ok=True)
+            return None, f"Failed compiling macOS Vision OCR helper: {exc}"
+        finally:
+            src_path.unlink(missing_ok=True)
 
-    tmp_bin.replace(bin_path)
-    return bin_path, None
+        if proc.returncode != 0 or not tmp_bin.is_file():
+            tmp_bin.unlink(missing_ok=True)
+            err = (proc.stderr or proc.stdout or "").strip().splitlines()
+            tail = err[-1] if err else f"exit {proc.returncode}"
+            return None, f"swiftc failed compiling Vision OCR helper: {tail}"
+
+        tmp_bin.replace(bin_path)
+        return bin_path, None
 
 
 def _run_vision_ocr(image_paths: list[Path], swiftc: str) -> tuple[dict[str, list[str]], str | None]:
@@ -151,15 +203,18 @@ def _run_vision_ocr(image_paths: list[Path], swiftc: str) -> tuple[dict[str, lis
         manifest_path = Path(tf.name)
         json.dump([str(p) for p in image_paths], tf)
 
+    # Serialize macOS Vision invocations across threads & sibling CLI processes so parallel batches
+    # do not contend on macOS's shared Vision/ANE daemon and cause spurious timeouts.
     try:
-        proc = subprocess.run(
-            [str(bin_path), str(manifest_path)],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(30, len(image_paths) * 4),
-        )
+        with _VISION_EXEC_LOCK, _advisory_file_lock(bin_path.parent / ".vision_exec.lock"):
+            proc = subprocess.run(
+                [str(bin_path), str(manifest_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(90, len(image_paths) * 6),
+            )
     except (OSError, subprocess.SubprocessError) as exc:
         return {}, f"macOS Vision OCR execution failed: {exc}"
     finally:

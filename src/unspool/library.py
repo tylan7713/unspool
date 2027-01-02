@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from .media import VIDEO_EXTS, UnspoolError, is_url
+from .media import VIDEO_EXTS, UnspoolError, is_url, resolve_display_title
 
 _TRACKING_PARAMS = frozenset({
     "si",
@@ -284,7 +284,11 @@ def index_run(run_dir: Path, *, db_path: Path | None = None) -> dict | None:
 
     source_key, key_plat, video_id = canonical_source_key(source_url or str(resolved), info=raw_info)
     platform_name = str(meta.get("platform") or fm.get("platform") or key_plat or "local")
-    title = str(meta.get("title") or fm.get("title") or resolved.name)
+    raw_title = str(meta.get("title") or fm.get("title") or resolved.name)
+    title = resolve_display_title(
+        {"title": raw_title, "description": (raw_info or {}).get("description") or meta.get("description") or ""},
+        fallback=resolved.name,
+    )
     creator = str(meta.get("uploader") or fm.get("creator") or "") or None
     preset = str(summary.get("preset") or ("reference" if has_reference else "tutorial"))
     mode = str(summary.get("extraction_mode") or fm.get("extraction_mode") or "")
@@ -468,21 +472,56 @@ def index_run(run_dir: Path, *, db_path: Path | None = None) -> dict | None:
     }
 
 
+_SKIP_INDEX_DIRS = frozenset({
+    "frames",
+    "zoom",
+    "contact_sheets",
+    "hero_frames",
+    "hero_clips",
+    "__pycache__",
+})
+
+
+def _is_run_dir(path: Path) -> bool:
+    return (
+        (path / "summary.json").is_file()
+        or (path / "training.md").is_file()
+        or (path / "reference.md").is_file()
+    )
+
+
 def index_directory(
     base_dir: Path,
     *,
     db_path: Path | None = None,
     prune: bool = False,
+    max_depth: int = 6,
 ) -> dict:
-    """Index all unspool run directories inside `base_dir` and optionally prune deleted ones."""
+    """Index all unspool run directories under `base_dir` (including nested trees) and optionally prune missing ones."""
     resolved = base_dir.expanduser().resolve()
     indexed: list[str] = []
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > max_depth or not cur.is_dir() or cur.is_symlink():
+            return
+        if _is_run_dir(cur):
+            res = index_run(cur, db_path=db_path)
+            if res is not None:
+                indexed.append(res["run_dir"])
+            return
+        try:
+            children = sorted(cur.iterdir())
+        except OSError:
+            return
+        for child in children:
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if child.name.startswith(".") or child.name in _SKIP_INDEX_DIRS:
+                continue
+            _walk(child, depth + 1)
+
     if resolved.is_dir():
-        for child in sorted(resolved.iterdir()):
-            if child.is_dir():
-                res = index_run(child, db_path=db_path)
-                if res is not None:
-                    indexed.append(res["run_dir"])
+        _walk(resolved, 0)
 
     pruned = prune_missing_runs(db_path=db_path) if prune else 0
     return {

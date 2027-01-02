@@ -227,3 +227,40 @@ def test_ocr_dedup_urls_markdown_and_mcp_search(
         assert "unspool mcp" in search_data["ocr_matches"][0]["text"]
 
     asyncio.run(exercise())
+
+
+def test_vision_ocr_compile_lock_is_thread_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache_home = tmp_path / "home"
+    cache_home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: cache_home))
+
+    compile_calls = 0
+
+    def fake_subprocess_run(cmd: list[str], **_kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        time.sleep(0.05)
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(out_path, 0o700)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ocr_mod.subprocess, "run", fake_subprocess_run)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _i: ocr_mod._get_or_compile_vision_binary("/usr/bin/swiftc"), range(4)))
+
+    assert compile_calls == 1
+    paths = [p for p, err in results]
+    assert all(err is None for _, err in results)
+    assert len(set(paths)) == 1
+    assert paths[0] is not None and paths[0].is_file()
+    # Temporary .swift source files should be cleaned up
+    assert list((cache_home / ".cache" / "unspool" / "ocr").glob("*.swift")) == []

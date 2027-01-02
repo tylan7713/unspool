@@ -14,6 +14,7 @@ from unspool.clean import clean_runs
 from unspool.core import run_extract
 from unspool.library import (
     canonical_source_key,
+    index_directory,
     index_run,
     list_library,
     prune_missing_runs,
@@ -239,3 +240,36 @@ def test_mcp_list_runs_and_search_library_confined(
         assert found["results"][0]["run_name"] == run1.name
 
     asyncio.run(exercise())
+
+
+def test_index_directory_traverses_nested_subdirectories_and_skips_hidden(tmp_path: Path) -> None:
+    db_path = tmp_path / "nested.db"
+    root = tmp_path / "archive"
+    yt_run = root / "youtube" / "20270102_yt_abc12345"
+    ig_run = root / "instagram" / "20270102_reel_xyz"
+    hidden_run = root / ".hidden" / "20270102_skip"
+    for d, title, desc in (
+        (yt_run, "YouTube UI Tips", ""),
+        (ig_run, "Video by zanderwhitehurst", "Stop adding borders to cards\nMore text"),
+        (hidden_run, "Should Be Skipped", ""),
+    ):
+        d.mkdir(parents=True)
+        (d / "summary.json").write_text(
+            json.dumps({
+                "preset": "reference",
+                "source": f"https://example.com/{d.name}",
+                "metadata": {"title": title, "description": desc, "platform": "Instagram"},
+            }),
+            encoding="utf-8",
+        )
+
+    res = index_directory(root, db_path=db_path)
+    assert res["indexed_count"] == 2
+    assert str(yt_run.resolve()) in res["indexed"]
+    assert str(ig_run.resolve()) in res["indexed"]
+    assert str(hidden_run.resolve()) not in res["indexed"]
+
+    listed = list_library(db_path=db_path)
+    titles = {item["title"] for item in listed["results"]}
+    assert "YouTube UI Tips" in titles
+    assert "Stop adding borders to cards (@zanderwhitehurst)" in titles

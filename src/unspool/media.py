@@ -12,11 +12,33 @@ import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 VIDEO_EXTS = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts"})
 IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+_GENERIC_SOCIAL_TITLE_RE = re.compile(r"^(?:video|post|reel|photo)\s+by\s+@?([\w.-]+)$", re.IGNORECASE)
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+
+
+def resolve_display_title(info: dict, fallback: str = "Untitled Video") -> str:
+    """Return a crisp display title, upgrading generic Instagram 'Video by <handle>' titles from description."""
+    raw_title = str(info.get("title") or "").strip()
+    match = _GENERIC_SOCIAL_TITLE_RE.match(raw_title)
+    if match:
+        handle = match.group(1)
+        desc = str(info.get("description") or "")
+        for line in desc.splitlines():
+            cleaned = re.sub(r"\s+", " ", line).strip(" \t\r\n-—–•|:")
+            if not cleaned:
+                continue
+            tokens = cleaned.split()
+            if all(tok.startswith("#") for tok in tokens):
+                continue
+            if len(cleaned) > 72:
+                cleaned = cleaned[:69].rstrip() + "..."
+            return f"{cleaned} (@{handle})"
+    return raw_title or fallback
 
 
 class UnspoolError(RuntimeError):
@@ -133,7 +155,7 @@ def inspect_video(
             "is_url": True,
             "source": source,
             "webpage_url": info.get("webpage_url") or source,
-            "title": info.get("title") or "Untitled Video",
+            "title": resolve_display_title(info, "Untitled Video"),
             "platform": info.get("extractor_key") or info.get("extractor") or "web",
             "uploader": info.get("uploader") or info.get("channel"),
             "upload_date": info.get("upload_date"),
@@ -338,6 +360,14 @@ def _format_download_section(start: float | None, end: float | None) -> str:
     return f"*{s}-{e}"
 
 
+def _is_subtitle_download_error(err_text: str) -> bool:
+    """Detect yt-dlp failures caused solely by remote subtitle downloads (e.g., YouTube HTTP 429)."""
+    low = err_text.lower()
+    if "unable to download video subtitles" in low:
+        return True
+    return "subtitle" in low and ("429" in low or "too many requests" in low)
+
+
 def download_media(
     yt_dlp: str,
     url: str,
@@ -367,25 +397,30 @@ def download_media(
 
     is_carousel_mode = bool(carousel or is_instagram_post_url(url))
 
-    def build_cmd(use_sections: bool) -> list[str]:
+    def build_cmd(use_sections: bool, include_subs: bool = True) -> list[str]:
         cmd = [
             yt_dlp,
             "--concurrent-fragments",
             str(max(1, concurrent_fragments)),
             "--write-info-json",
-            "--write-subs",
-            "--write-auto-subs",
-            "--sub-langs",
-            sub_langs,
-            "--convert-subs",
-            "vtt",
+        ]
+        if include_subs:
+            cmd.extend([
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                sub_langs,
+                "--convert-subs",
+                "vtt",
+            ])
+        cmd.extend([
             "-S",
             sort_spec,
             "-f",
             fmt,
             "--merge-output-format",
             "mp4",
-        ]
+        ])
         if is_carousel_mode:
             cmd.extend(["-o", f"{prefix}/item_%(autonumber)03d.%(ext)s"])
         else:
@@ -412,19 +447,45 @@ def download_media(
         cmd.extend(["--", url])
         return cmd
 
+    def _run_download(use_sections: bool) -> str | None:
+        try:
+            run_cmd(build_cmd(use_sections, include_subs=True))
+            return None
+        except UnspoolError as exc:
+            if not _is_subtitle_download_error(str(exc)):
+                raise
+            # If yt-dlp already wrote complete media files before failing on subtitles, keep them;
+            # otherwise retry cleanly without subtitle flags so HTTP 429 on captions never kills the run.
+            existing_media = [
+                p
+                for p in run_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in (VIDEO_EXTS | IMAGE_EXTS)
+            ]
+            if not existing_media:
+                for leftover in run_dir.glob("*.part"):
+                    leftover.unlink(missing_ok=True)
+                for leftover in run_dir.glob("*.ytdl"):
+                    leftover.unlink(missing_ok=True)
+                run_cmd(build_cmd(use_sections, include_subs=False))
+            return (
+                "Remote subtitles were skipped due to rate limiting (HTTP 429 / subtitle download error); "
+                "video downloaded cleanly and audio fallback / --transcribe remain available."
+            )
+
     want_sections = (start is not None or end is not None) and not is_carousel_mode
     was_sliced = False
+    subtitle_warning: str | None = None
     if want_sections:
         try:
-            run_cmd(build_cmd(True))
+            subtitle_warning = _run_download(True)
             was_sliced = True
         except UnspoolError:
             for leftover in run_dir.glob("video*"):
                 leftover.unlink(missing_ok=True)
-            run_cmd(build_cmd(False))
+            subtitle_warning = _run_download(False)
             was_sliced = False
     else:
-        run_cmd(build_cmd(False))
+        subtitle_warning = _run_download(False)
 
     media_items = sorted(
         p
@@ -453,6 +514,7 @@ def download_media(
         "was_sliced": was_sliced,
         "carousel": is_multi,
         "carousel_items": media_items if is_multi else [],
+        "subtitle_warning": subtitle_warning,
     }
 
 
@@ -772,10 +834,32 @@ def extract_audio(
     return out_path
 
 
+def _slug_source_for_url(source: str) -> str:
+    """Derive a clean, recognizable folder slug from a URL (extracting YouTube video IDs instead of 'watch')."""
+    parsed = urlparse(source)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+
+    if host in ("youtu.be", "www.youtu.be"):
+        vid = path.strip("/").split("/")[0]
+        if _YT_ID_RE.match(vid):
+            return f"yt_{vid}"
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"] and _YT_ID_RE.match(qs["v"][0]):
+            return f"yt_{qs['v'][0]}"
+        for prefix in ("/shorts/", "/embed/", "/live/"):
+            if path.startswith(prefix):
+                vid = path[len(prefix) :].split("/")[0]
+                if _YT_ID_RE.match(vid):
+                    return f"yt_{vid}"
+    return path
+
+
 def make_run_dir(base_dir: Path, source: str) -> Path:
     base_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    slug_src = urlparse(source).path if is_url(source) else Path(source).stem
+    slug_src = _slug_source_for_url(source) if is_url(source) else Path(source).stem
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", slug_src).strip("_")[:32] or "video"
     suffix = 0
     while True:
