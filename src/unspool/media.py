@@ -14,6 +14,10 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+VIDEO_EXTS = frozenset({".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".ts"})
+IMAGE_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+CROP_RE = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+
 
 class UnspoolError(RuntimeError):
     """Raised when a video extraction, zoom, or media operation fails."""
@@ -72,6 +76,14 @@ def is_url(value: str) -> bool:
         return False
     parsed = urlparse(value)
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def is_instagram_post_url(value: str) -> bool:
+    if not is_url(value):
+        return False
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").lower()
+    return (host == "instagram.com" or host.endswith(".instagram.com")) and parsed.path.startswith("/p/")
 
 
 def is_safe_public_url(value: str) -> bool:
@@ -326,7 +338,7 @@ def _format_download_section(start: float | None, end: float | None) -> str:
     return f"*{s}-{e}"
 
 
-def download_video(
+def download_media(
     yt_dlp: str,
     url: str,
     run_dir: Path,
@@ -336,30 +348,28 @@ def download_video(
     concurrent_fragments: int,
     cookies: str | None,
     cookies_from_browser: str | None,
+    *,
     start: float | None = None,
     end: float | None = None,
-) -> tuple[Path, dict, bool]:
-    """Download video, info.json, and subtitles via yt-dlp.
-
-    When start/end are specified, attempts slice-only downloading via
-    `--download-sections` first and falls back cleanly to a full download if
-    the extractor rejects section slicing.
-
-    Returns (video_path, info_dict, was_sliced).
-    """
+    sponsorblock: str = "off",
+    comments: int = 0,
+    carousel: bool = False,
+) -> dict:
+    """Download video (or multi-slide Instagram carousel), info.json, comments, and subtitles via yt-dlp."""
     prefix = str(run_dir).replace("%", "%%")
     fmt = "bv*/b" if video_only else "bv*+ba/b"
-    # yt-dlp `res:` measures the shorter edge min(width, height), so res:720 picks
-    # 1280x720 on landscape YouTube AND 720x1280 on vertical Instagram Reels/Shorts.
     sort_spec = f"res:{max_height},vcodec:h264,ext:mp4" if max_height > 0 else "vcodec:h264,ext:mp4"
 
     if cookies and cookies_from_browser:
         raise UnspoolError("Use either --cookies or --cookies-from-browser, not both.")
+    if sponsorblock not in ("off", "mark", "remove"):
+        raise UnspoolError("--sponsorblock must be 'off', 'mark', or 'remove'.")
+
+    is_carousel_mode = bool(carousel or is_instagram_post_url(url))
 
     def build_cmd(use_sections: bool) -> list[str]:
         cmd = [
             yt_dlp,
-            "--no-playlist",
             "--concurrent-fragments",
             str(max(1, concurrent_fragments)),
             "--write-info-json",
@@ -375,10 +385,25 @@ def download_video(
             fmt,
             "--merge-output-format",
             "mp4",
-            "-o",
-            f"{prefix}/video.%(ext)s",
         ]
-        if use_sections:
+        if is_carousel_mode:
+            cmd.extend(["-o", f"{prefix}/item_%(autonumber)03d.%(ext)s"])
+        else:
+            cmd.extend(["--no-playlist", "-o", f"{prefix}/video.%(ext)s"])
+
+        if sponsorblock == "mark":
+            cmd.extend(["--sponsorblock-mark", "all"])
+        elif sponsorblock == "remove":
+            cmd.extend(["--sponsorblock-remove", "sponsor,selfpromo,interaction"])
+
+        if comments > 0:
+            cmd.extend([
+                "--write-comments",
+                "--extractor-args",
+                f"youtube:max_comments={int(comments)},all,0,0;comment_sort=top",
+            ])
+
+        if use_sections and not is_carousel_mode:
             cmd.extend(["--download-sections", _format_download_section(start, end)])
         if cookies:
             cmd.extend(["--cookies", str(Path(cookies).expanduser().resolve())])
@@ -387,14 +412,13 @@ def download_video(
         cmd.extend(["--", url])
         return cmd
 
-    want_sections = start is not None or end is not None
+    want_sections = (start is not None or end is not None) and not is_carousel_mode
     was_sliced = False
     if want_sections:
         try:
             run_cmd(build_cmd(True))
             was_sliced = True
         except UnspoolError:
-            # Clean any partial files and fall back to full download
             for leftover in run_dir.glob("video*"):
                 leftover.unlink(missing_ok=True)
             run_cmd(build_cmd(False))
@@ -402,23 +426,66 @@ def download_video(
     else:
         run_cmd(build_cmd(False))
 
-    mp4_candidates = sorted(run_dir.glob("video*.mp4"))
-    if not mp4_candidates:
-        media_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4v"}
-        mp4_candidates = sorted(p for p in run_dir.iterdir() if p.suffix.lower() in media_exts)
-    if not mp4_candidates:
-        raise UnspoolError(f"yt-dlp finished but no video file was found in {run_dir}")
-    video_path = mp4_candidates[0]
+    media_items = sorted(
+        p
+        for p in run_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (VIDEO_EXTS | IMAGE_EXTS)
+    )
+    video_items = [p for p in media_items if p.suffix.lower() in VIDEO_EXTS]
+    image_items = [p for p in media_items if p.suffix.lower() in IMAGE_EXTS]
+
+    if not media_items:
+        raise UnspoolError(f"yt-dlp finished but no video or image file was found in {run_dir}")
 
     info: dict = {}
-    info_files = sorted(run_dir.glob("video*.info.json"))
+    info_files = sorted(run_dir.glob("*.info.json"))
     if info_files:
         try:
             info = json.loads(info_files[0].read_text(encoding="utf-8"))
         except (OSError, ValueError):
             info = {}
 
-    return video_path, info, was_sliced
+    is_multi = is_carousel_mode and (len(media_items) > 1 or (len(image_items) > 0 and len(video_items) == 0))
+    primary_video = video_items[0] if video_items else None
+    return {
+        "video_path": primary_video,
+        "info": info,
+        "was_sliced": was_sliced,
+        "carousel": is_multi,
+        "carousel_items": media_items if is_multi else [],
+    }
+
+
+def download_video(
+    yt_dlp: str,
+    url: str,
+    run_dir: Path,
+    sub_langs: str,
+    max_height: int,
+    video_only: bool,
+    concurrent_fragments: int,
+    cookies: str | None,
+    cookies_from_browser: str | None,
+    start: float | None = None,
+    end: float | None = None,
+) -> tuple[Path, dict, bool]:
+    """Backwards-compatible single-video download returning `(video_path, info_dict, was_sliced)`."""
+    res = download_media(
+        yt_dlp,
+        url,
+        run_dir,
+        sub_langs,
+        max_height,
+        video_only,
+        concurrent_fragments,
+        cookies,
+        cookies_from_browser,
+        start=start,
+        end=end,
+    )
+    if res["video_path"] is None:
+        raise UnspoolError(f"yt-dlp finished but no video file was found in {run_dir}")
+    return res["video_path"], res["info"], res["was_sliced"]
 
 
 def parse_frame_rate(rate_str: str | None) -> float | None:
@@ -528,6 +595,136 @@ def extract_heatmap_peaks(info: dict, top_n: int = 5, min_value: float = 0.5) ->
 
     picked.sort(key=lambda p: p["start_seconds"])
     return [{k: v for k, v in p.items() if k != "mid_s"} for p in picked]
+
+
+def extract_sponsorblock_segments(info: dict) -> list[dict]:
+    """Normalize SponsorBlock chapters from yt-dlp info.json when `--sponsorblock-mark` was used."""
+    raw = info.get("sponsorblock_chapters") or []
+    segments: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        category = str(item.get("category") or item.get("title") or "sponsor").strip()
+        title = str(item.get("title") or category).strip()
+        try:
+            start_s = float(item.get("start_time") or 0.0)
+            end_s = float(item.get("end_time") or start_s)
+        except (TypeError, ValueError):  # noqa: S112
+            continue
+        segments.append({
+            "category": category,
+            "title": title,
+            "start_seconds": round(start_s, 2),
+            "end_seconds": round(end_s, 2),
+            "duration_seconds": round(max(0.0, end_s - start_s), 2),
+            "start_timestamp": format_time(start_s, include_ms=False),
+            "end_timestamp": format_time(end_s, include_ms=False),
+        })
+    return segments
+
+
+def extract_top_comments(info: dict, limit: int = 20) -> list[dict]:
+    """Extract top & pinned YouTube comments from yt-dlp info.json (pinned & creator comments first)."""
+    raw = info.get("comments") or []
+    if not isinstance(raw, list) or not raw:
+        return []
+    parsed: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        parsed.append({
+            "author": str(item.get("author") or "unknown").strip(),
+            "text": text[:600],
+            "like_count": int(item.get("like_count") or 0),
+            "is_pinned": bool(item.get("is_pinned")),
+            "author_is_uploader": bool(item.get("author_is_uploader")),
+        })
+    parsed.sort(
+        key=lambda c: (1 if c["is_pinned"] else 0, 1 if c["author_is_uploader"] else 0, c["like_count"]),
+        reverse=True,
+    )
+    return parsed[: max(1, int(limit))]
+
+
+def detect_crop_box(
+    ffmpeg: str,
+    video_path: Path,
+    src_width: int,
+    src_height: int,
+    duration: float,
+    *,
+    local_start: float | None = None,
+    local_end: float | None = None,
+    ffmpeg_threads: int = 0,
+) -> dict | None:
+    """Detect letterboxing / pillarboxing bars using conservative union of ffmpeg `cropdetect` samples."""
+    if src_width <= 16 or src_height <= 16 or duration <= 0:
+        return None
+    base_start = local_start or 0.0
+    span = (local_end - base_start) if local_end is not None else max(0.1, duration - base_start)
+    if span <= 0:
+        return None
+
+    probe_fracs = (0.15, 0.50, 0.85) if span >= 2.5 else (0.50,)
+    boxes: list[tuple[int, int, int, int]] = []
+    for frac in probe_fracs:
+        seek_t = base_start + span * frac
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "info",
+            "-threads",
+            str(ffmpeg_threads),
+            "-ss",
+            f"{seek_t:.3f}",
+            *local_ffmpeg_input(video_path),
+            "-t",
+            "0.6",
+            "-vf",
+            "cropdetect=limit=24:round=2:reset=0",
+            "-f",
+            "null",
+            "-",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            continue
+        for m in CROP_RE.finditer(proc.stderr):
+            w, h, x, y = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            if w > 0 and h > 0:
+                boxes.append((w, h, x, y))
+
+    if not boxes:
+        return None
+
+    x1 = min(x for _, _, x, _ in boxes)
+    y1 = min(y for _, _, _, y in boxes)
+    x2 = max(x + w for w, _, x, _ in boxes)
+    y2 = max(y + h for _, h, _, y in boxes)
+    cw = max(16, ((min(src_width, x2) - max(0, x1)) // 2) * 2)
+    ch = max(16, ((min(src_height, y2) - max(0, y1)) // 2) * 2)
+    cx = max(0, min(src_width - cw, x1))
+    cy = max(0, min(src_height - ch, y1))
+
+    # Only activate when meaningfully trimming bars (>= 8px) without slicing away >45% of content
+    removes_bars = (cw <= src_width - 8) or (ch <= src_height - 8)
+    safe_bounds = (cw >= src_width * 0.55) and (ch >= src_height * 0.55)
+    if not (removes_bars and safe_bounds):
+        return None
+
+    return {
+        "filter": f"crop={cw}:{ch}:{cx}:{cy}",
+        "width": cw,
+        "height": ch,
+        "x": cx,
+        "y": cy,
+        "source_width": src_width,
+        "source_height": src_height,
+    }
 
 
 def trim_clip(

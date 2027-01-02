@@ -48,6 +48,7 @@ def sample_video_stream(
     target_width: int = 160,
     target_fps: float = 4.0,
     max_samples: int = 600,
+    crop_filter: str | None = None,
     ffmpeg_threads: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Decode a lightweight low-res RGB24 stream via ffmpeg into a numpy array `(N, H, W, 3)`."""
@@ -63,6 +64,11 @@ def sample_video_stream(
     w = max(16, (min(target_width, src_width) // 2) * 2)
     h = max(16, (int(round(src_height * (w / src_width))) // 2) * 2)
 
+    vf_parts = [f"fps={eff_fps:.6f}"]
+    if crop_filter:
+        vf_parts.append(crop_filter)
+    vf_parts.append(f"scale={w}:{h}:flags=fast_bilinear")
+
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-threads", str(ffmpeg_threads)]
     if local_start is not None:
         cmd.extend(["-ss", f"{local_start:.3f}"])
@@ -71,7 +77,7 @@ def sample_video_stream(
         cmd.extend(["-t", f"{span:.3f}"])
     cmd.extend([
         "-vf",
-        f"fps={eff_fps:.6f},scale={w}:{h}:flags=fast_bilinear",
+        ",".join(vf_parts),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -138,6 +144,7 @@ def select_budgeted_shots(
     span_end: float,
     chapters: list[dict] | None = None,
     heatmap_peaks: list[dict] | None = None,
+    sponsor_segments: list[dict] | None = None,
 ) -> list[dict]:
     """Select up to `budget` high-information shot intervals & representative frames across a video.
 
@@ -190,10 +197,18 @@ def select_budgeted_shots(
     # Maintain cut anchors as list of (timestamp, reason, priority)
     anchors: list[tuple[float, str]] = [(span_start, "hook")]
 
-    def _try_add_anchor(ts: float, reason: str, sep: float = min_sep) -> bool:
+    def _in_sponsor(ts: float) -> bool:
+        return any(
+            float(seg.get("start_seconds", 0.0)) <= ts < float(seg.get("end_seconds", 0.0))
+            for seg in (sponsor_segments or [])
+        )
+
+    def _try_add_anchor(ts: float, reason: str, sep: float = min_sep, skip_sponsor: bool = True) -> bool:
         if len(anchors) >= target:
             return False
         if not (span_start <= ts < span_end):
+            return False
+        if skip_sponsor and _in_sponsor(ts):
             return False
         if any(abs(ts - existing_t) < sep for existing_t, _ in anchors):
             return False

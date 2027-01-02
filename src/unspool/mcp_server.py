@@ -119,8 +119,8 @@ def _validate_mcp_source(source: str, allowed_local_roots: list[Path]) -> str:
         raise UnspoolError(f"Unsupported URL scheme in source: {src!r} (only http:// and https:// are allowed).")
 
     local = Path(src).expanduser().resolve()
-    if not local.is_file():
-        raise UnspoolError(f"Local video file not found: {local}")
+    if not (local.is_file() or local.is_dir()):
+        raise UnspoolError(f"Local video file or directory not found: {local}")
     if allowed_local_roots and not any(local.is_relative_to(r) for r in allowed_local_roots):
         roots_str = ", ".join(str(r) for r in allowed_local_roots)
         raise UnspoolError(
@@ -191,6 +191,11 @@ def create_mcp_server(
         start: str | None = None,
         end: str | None = None,
         dedup: bool = False,
+        ocr: Literal["off", "auto", "vision", "tesseract"] = "off",
+        autocrop: bool = False,
+        sponsorblock: Literal["off", "mark", "remove"] = "off",
+        comments: int = 0,
+        carousel: bool = False,
         transcribe: Literal["off", "auto", "mlx_whisper", "parakeet-mlx", "whisper", "whisper-cli", "whisper-cpp"] = "off",
         max_frames: int = 64,
         sheet_format: Literal["jpg", "webp"] = "jpg",
@@ -221,6 +226,11 @@ def create_mcp_server(
             start=start_s,
             end=end_s,
             dedup=dedup,
+            ocr=ocr,
+            autocrop=autocrop,
+            sponsorblock=sponsorblock,
+            comments=max(0, min(int(comments), 50)),
+            carousel=carousel,
             transcribe=transcribe,
             contact_sheet=True,
             sheet_format=sheet_format,
@@ -378,14 +388,15 @@ def create_mcp_server(
         name="get_telemetry",
         description=(
             "Query structured telemetry from an existing run_dir: pacing table, per-shot HEX color palettes, "
-            "audio BPM & beat alignment, chapters, metadata, or transcript (with optional case-insensitive query search)."
+            "audio BPM & beat alignment, chapters, OCR text, top comments, metadata, or transcript "
+            "(with optional case-insensitive query search across transcript, chapters, OCR, and comments)."
         ),
         structured_output=False,
     )
     @_guard_tool
     def tool_get_telemetry(
         run_dir: str,
-        section: Literal["all", "pacing", "color", "audio", "chapters", "transcript", "metadata"] = "all",
+        section: Literal["all", "pacing", "color", "audio", "chapters", "transcript", "ocr", "comments", "metadata"] = "all",
         query: str | None = None,
     ) -> list[types.TextContent]:
         confined = _resolve_confined_run_dir(run_dir, allowed_root)
@@ -395,6 +406,7 @@ def create_mcp_server(
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         telemetry = summary.get("telemetry") or {}
         metadata = summary.get("metadata") or {}
+        ocr_block = summary.get("ocr") or {}
 
         transcript_lines: list[str] = []
         t_path = confined / "transcript.txt"
@@ -407,6 +419,14 @@ def create_mcp_server(
             matched_chapters = [
                 ch for ch in (metadata.get("chapters") or []) if needle in str(ch.get("title", "")).lower()
             ]
+            matched_ocr = [
+                ent for ent in (ocr_block.get("unique_entries") or [])
+                if needle in str(ent.get("text", "")).lower()
+            ]
+            matched_comments = [
+                cm for cm in (metadata.get("comments") or [])
+                if needle in str(cm.get("text", "")).lower()
+            ]
             return [
                 _json_text({
                     "ok": True,
@@ -414,6 +434,8 @@ def create_mcp_server(
                     "query": query,
                     "transcript_matches": matched_lines[:100],
                     "chapter_matches": matched_chapters,
+                    "ocr_matches": matched_ocr[:50],
+                    "comment_matches": matched_comments[:30],
                 })
             ]
 
@@ -426,9 +448,18 @@ def create_mcp_server(
             audio.pop("energy_curve", None)
             data = {"ok": True, "audio": audio}
         elif section == "chapters":
-            data = {"ok": True, "chapters": metadata.get("chapters") or [], "heatmap_peaks": metadata.get("heatmap_peaks") or []}
+            data = {
+                "ok": True,
+                "chapters": metadata.get("chapters") or [],
+                "heatmap_peaks": metadata.get("heatmap_peaks") or [],
+                "sponsorblock_segments": metadata.get("sponsorblock_segments") or [],
+            }
         elif section == "transcript":
             data = {"ok": True, "transcript_source": summary.get("transcript_source"), "lines": transcript_lines}
+        elif section == "ocr":
+            data = {"ok": True, "ocr": summary.get("ocr")}
+        elif section == "comments":
+            data = {"ok": True, "comments": metadata.get("comments") or []}
         elif section == "metadata":
             data = {"ok": True, "metadata": metadata}
         else:
@@ -441,10 +472,13 @@ def create_mcp_server(
                 "pacing": summary.get("pacing"),
                 "color": telemetry.get("color"),
                 "audio": audio or None,
+                "ocr": summary.get("ocr"),
                 "chapters": metadata.get("chapters") or [],
                 "heatmap_peaks": metadata.get("heatmap_peaks") or [],
+                "sponsorblock_segments": metadata.get("sponsorblock_segments") or [],
+                "comment_count": len(metadata.get("comments") or []),
                 "transcript_line_count": len(transcript_lines),
-                "metadata": {k: v for k, v in metadata.items() if k not in ("chapters", "heatmap_peaks")},
+                "metadata": {k: v for k, v in metadata.items() if k not in ("chapters", "heatmap_peaks", "comments", "sponsorblock_segments")},
             }
         return [_json_text(data)]
 

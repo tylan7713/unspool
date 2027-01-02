@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unspool-cli"
-version = "0.7.0"
+version = "0.8.0"
 description = "Agent-native video eye (CLI + Skills + MCP Server): unspool YouTube, Instagram, and local videos into clean-shot visuals, creative telemetry (HEX palettes, movie barcode, BPM & beat-sync, motion), upgraded contact sheets, zoom clips, and Markdown."
 readme = "README.md"
 license = "MIT"

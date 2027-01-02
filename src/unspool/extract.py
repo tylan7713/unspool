@@ -8,9 +8,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 
-from .analysis import analyze_shots_visual, default_smart_budget, select_budgeted_shots
-from .media import UnspoolError, detect_hwaccel, format_time, local_ffmpeg_input, run_cmd
+from .analysis import analyze_shots_visual, default_smart_budget, extract_palette_from_rgb, select_budgeted_shots
+from .media import (
+    IMAGE_EXTS,
+    VIDEO_EXTS,
+    UnspoolError,
+    detect_hwaccel,
+    format_time,
+    local_ffmpeg_input,
+    probe_video,
+    run_cmd,
+)
 
 PTS_RE = re.compile(r"pts_time:\s*([0-9]+(?:\.[0-9]+)?)")
 
@@ -24,15 +34,19 @@ def detect_scene_cuts(
     local_end: float | None = None,
     abs_origin: float = 0.0,
     max_frames: int = 0,
+    crop_filter: str | None = None,
     ffmpeg_threads: int = 0,
 ) -> list[float]:
     """Fast analysis-only pass to detect exact scene cut timestamps without writing blurry JPEGs."""
     clip_start = local_start or 0.0
-    filters = [
+    filters: list[str] = []
+    if crop_filter:
+        filters.append(crop_filter)
+    filters.extend([
         "scale=320:-2:flags=fast_bilinear",
         f"select='eq(n,0)+gt(scene,{scene_threshold:.4f})'",
         "showinfo",
-    ]
+    ])
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "info", "-threads", str(ffmpeg_threads)]
     if local_start is not None:
         cmd.extend(["-ss", f"{local_start:.3f}"])
@@ -57,6 +71,7 @@ def extract_timestamps(
     timestamps: list[float],
     width: int,
     *,
+    crop_filter: str | None = None,
     ffmpeg_threads: int = 0,
     local_offset: float = 0.0,
     start_index: int = 1,
@@ -85,8 +100,13 @@ def extract_timestamps(
             f"{seek_ts:.3f}",
             *local_ffmpeg_input(video_path),
         ]
+        vf_parts: list[str] = []
+        if crop_filter:
+            vf_parts.append(crop_filter)
         if width > 0:
-            cmd.extend(["-vf", f"scale={width}:-2:flags=lanczos"])
+            vf_parts.append(f"scale={width}:-2:flags=lanczos")
+        if vf_parts:
+            cmd.extend(["-vf", ",".join(vf_parts)])
         cmd.extend(["-frames:v", "1", "-q:v", "2", str(out_path)])
         run_cmd(cmd)
         if not out_path.is_file():
@@ -130,6 +150,7 @@ def extract_clean_scene_frames(
     local_offset: float = 0.0,
     sample_timestamps: np.ndarray | None = None,
     sample_frames: np.ndarray | None = None,
+    crop_filter: str | None = None,
     ffmpeg_threads: int = 0,
 ) -> list[dict]:
     """Detect exact scene cuts, pick the sharpest/midpoint settled frame per shot,
@@ -142,6 +163,7 @@ def extract_clean_scene_frames(
         local_end=local_end,
         abs_origin=abs_origin,
         max_frames=max_frames,
+        crop_filter=crop_filter,
         ffmpeg_threads=ffmpeg_threads,
     )
 
@@ -167,6 +189,7 @@ def extract_clean_scene_frames(
         frames_dir,
         chosen_timestamps,
         width=width,
+        crop_filter=crop_filter,
         ffmpeg_threads=ffmpeg_threads,
         local_offset=local_offset,
     )
@@ -198,6 +221,8 @@ def extract_smart_budget_frames(
     sample_frames: np.ndarray | None = None,
     chapters: list[dict] | None = None,
     heatmap_peaks: list[dict] | None = None,
+    sponsor_segments: list[dict] | None = None,
+    crop_filter: str | None = None,
     ffmpeg_threads: int = 0,
 ) -> list[dict]:
     """Adaptive token-budget sampling: pick up to `budget` high-information frames balancing
@@ -219,6 +244,7 @@ def extract_smart_budget_frames(
         span_end=span_end,
         chapters=chapters,
         heatmap_peaks=heatmap_peaks,
+        sponsor_segments=sponsor_segments,
     )
 
     chosen_timestamps = [item["selected_seconds"] for item in plan]
@@ -228,6 +254,7 @@ def extract_smart_budget_frames(
         frames_dir,
         chosen_timestamps,
         width=width,
+        crop_filter=crop_filter,
         ffmpeg_threads=ffmpeg_threads,
         local_offset=local_offset,
     )
@@ -259,6 +286,7 @@ def extract_frames(
     max_frames: int,
     width: int,
     dedup: bool = False,
+    crop_filter: str | None = None,
     ffmpeg_threads: int = 0,
     abs_origin: float | None = None,
 ) -> list[dict]:
@@ -273,20 +301,28 @@ def extract_frames(
 
     if mode == "fps":
         filters.append(f"fps={fps:.6f}")
+        if crop_filter:
+            filters.append(crop_filter)
         if width > 0:
             filters.append(f"scale={width}:-2:flags=fast_bilinear")
         fps_mode = "vfr"
     elif mode == "scene":
+        if crop_filter:
+            filters.append(crop_filter)
         if width > 0:
             filters.append(f"scale={width}:-2:flags=fast_bilinear")
         filters.append(f"select='eq(n,0)+gt(scene,{scene_threshold:.4f})'")
         fps_mode = "vfr"
     elif mode == "keyframes":
         skip_nokey = True
+        if crop_filter:
+            filters.append(crop_filter)
         if width > 0:
             filters.append(f"scale={width}:-2:flags=fast_bilinear")
         fps_mode = "passthrough"
     elif mode == "all":
+        if crop_filter:
+            filters.append(crop_filter)
         if width > 0:
             filters.append(f"scale={width}:-2:flags=fast_bilinear")
         fps_mode = "passthrough"
@@ -346,3 +382,117 @@ def extract_frames(
             "timestamp": format_time(abs_time, include_ms=True),
         })
     return frames
+
+
+def extract_carousel_items(
+    ffmpeg: str,
+    ffprobe: str,
+    items: list[Path],
+    frames_dir: Path,
+    *,
+    width: int = 1024,
+    mode: str = "scene",
+    fps: float = 1.0,
+    scene_threshold: float = 0.25,
+    ffmpeg_threads: int = 0,
+) -> tuple[list[dict], list[dict]]:
+    """Extract frames uniformly across mixed photo + video carousel slides (Instagram posts or local folders)."""
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    combined_frames: list[dict] = []
+    manifest: list[dict] = []
+    cursor_time = 0.0
+    seq = 0
+
+    for slide_idx, item in enumerate(items, start=1):
+        ext = item.suffix.lower()
+        if ext in IMAGE_EXTS:
+            seq += 1
+            dest = frames_dir / f"frame_{seq:05d}.jpg"
+            with Image.open(item) as im:
+                rgb = im.convert("RGB")
+                if width > 0 and rgb.width > width:
+                    new_h = max(16, int(round(rgb.height * (width / rgb.width))))
+                    rgb = rgb.resize((width, new_h), Image.Resampling.LANCZOS)
+                rgb.save(dest, format="JPEG", quality=92)
+                palette = extract_palette_from_rgb(np.asarray(rgb, dtype=np.uint8), n_colors=3)
+                im_w, im_h = rgb.size
+            combined_frames.append({
+                "index": seq,
+                "path": str(dest),
+                "rel_path": f"frames/{dest.name}",
+                "seconds": round(cursor_time, 3),
+                "timestamp": format_time(cursor_time, include_ms=True),
+                "slide_index": slide_idx,
+                "media_type": "image",
+                "source_file": item.name,
+                "palette": palette,
+            })
+            manifest.append({
+                "slide_index": slide_idx,
+                "media_type": "image",
+                "file": item.name,
+                "width": im_w,
+                "height": im_h,
+                "frame_count": 1,
+            })
+            cursor_time += 1.0
+        elif ext in VIDEO_EXTS:
+            probe = probe_video(ffprobe, item)
+            sub_dir = frames_dir / f"_slide_{slide_idx:03d}"
+            eff_mode = "scene" if mode in ("scene", "smart") else mode
+            slide_frames = extract_frames(
+                ffmpeg,
+                item,
+                sub_dir,
+                mode=eff_mode,
+                video_codec=probe.get("video_codec"),
+                start=None,
+                end=None,
+                fps=fps,
+                scene_threshold=scene_threshold,
+                max_frames=12,
+                width=width,
+                dedup=False,
+                ffmpeg_threads=ffmpeg_threads,
+                abs_origin=0.0,
+            )
+            moved = 0
+            for sf in slide_frames:
+                src_f = Path(sf["path"])
+                if not src_f.is_file():
+                    continue
+                seq += 1
+                dest = frames_dir / f"frame_{seq:05d}.jpg"
+                src_f.replace(dest)
+                with Image.open(dest) as im:
+                    palette = extract_palette_from_rgb(np.asarray(im.convert("RGB"), dtype=np.uint8), n_colors=3)
+                abs_t = round(cursor_time + float(sf["seconds"]), 3)
+                combined_frames.append({
+                    "index": seq,
+                    "path": str(dest),
+                    "rel_path": f"frames/{dest.name}",
+                    "seconds": abs_t,
+                    "timestamp": format_time(abs_t, include_ms=True),
+                    "slide_index": slide_idx,
+                    "media_type": "video",
+                    "source_file": item.name,
+                    "palette": palette,
+                })
+                moved += 1
+            for leftover in sub_dir.glob("*"):
+                leftover.unlink(missing_ok=True)
+            if sub_dir.is_dir():
+                sub_dir.rmdir()
+            dur = float(probe.get("duration") or 1.0)
+            manifest.append({
+                "slide_index": slide_idx,
+                "media_type": "video",
+                "file": item.name,
+                "duration_seconds": round(dur, 2),
+                "width": probe.get("width"),
+                "height": probe.get("height"),
+                "frame_count": moved,
+            })
+            cursor_time += max(1.0, dur)
+
+    return combined_frames, manifest

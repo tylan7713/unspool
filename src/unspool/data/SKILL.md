@@ -12,7 +12,7 @@ description: >-
   videos).
 license: MIT
 metadata:
-  version: "0.7.0"
+  version: "0.8.0"
 ---
 
 # unspool
@@ -48,7 +48,8 @@ Choose the workflow from the user's intent:
 - **Tutorial / educational video** (someone explaining how to do something):
   ```bash
   unspool "<URL-or-local-path>" --mode fps --fps 1 --dedup --contact-sheet
-  # Or --mode keyframes --contact-sheet for long videos, or --mode all for short clips
+  # With local on-screen OCR (slides/code/URLs), SponsorBlock removal & pinned/top comments:
+  unspool "<URL>" --budget 24 --ocr --skip-sponsors --comments 15 --contact-sheet
   ```
 - **Reference / inspiration video** (non-tutorial examples of great pacing, editing, camera moves, color, typography, UI motion, or hooks—e.g., "pull good elements from this", "use as a reference"):
   ```bash
@@ -105,6 +106,11 @@ Helpful flags:
 - `--shot-frame sharpest|midpoint|cut` — Control which frame represents each detected shot in `scene` mode (default: `sharpest`).
 - `--telemetry` / `--no-telemetry` — Toggle creative telemetry (HEX palettes, movie barcode, BPM/beat-sync, motion); enabled automatically for `--preset reference`.
 - `--sheet-format jpg|webp` and `--tile-width PX` — Customize contact sheet format & tile resolution.
+- `--ocr [auto|vision|tesseract]` — Extract on-screen text & URLs from frames (zero-install macOS Apple Vision or cross-platform `tesseract`).
+- `--autocrop` — Auto-detect and remove black letterboxing/pillarboxing bars (`ffmpeg cropdetect`) before extracting frames & contact sheets.
+- `--skip-sponsors` / `--mark-sponsors` / `--sponsorblock off|mark|remove` — Skip or mark YouTube SponsorBlock segments (and avoid smart-budget anchors inside sponsors).
+- `--comments N` — Fetch top & pinned YouTube comments (creator errata, repo links, timestamps) fenced as untrusted data in `video.md`.
+- `--carousel` — Download all slides of multi-item Instagram carousels / mixed photo+video posts (also supports local directories of photos + videos).
 - `--dedup` — Drop near-identical consecutive frames (`ffmpeg mpdecimate`) on static slides or talking-head videos.
 - `--transcribe` — Auto-run an installed local ASR binary (`mlx_whisper`, `parakeet-mlx`, `whisper`, `whisper-cli`, or `whisper-cpp`) when captions are missing.
 - `--cookies-from-browser chrome` (or `safari`, `firefox`, `brave`, `edge`) — Use only when Instagram/YouTube requires login.

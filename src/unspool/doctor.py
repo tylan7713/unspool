@@ -9,6 +9,7 @@ import sys
 from datetime import date
 
 from .media import ensure_path, get_version, install_hints
+from .ocr import detect_ocr_backends
 
 YTDLP_DATE_RE = re.compile(r"^(\d{4})\.(\d{2})\.(\d{2})")
 
@@ -104,5 +105,6 @@ def check_dependencies() -> dict:
         "js_runtime_warning": js_warning,
         "yt_dlp_staleness": yt_dlp_staleness,
         "optional_transcribers": detect_transcribers(),
+        "ocr_backends": detect_ocr_backends(),
         "install_hints": install_hints(missing),
     }

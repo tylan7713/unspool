@@ -155,7 +155,7 @@ def test_vertical_reel_sidecar_srt_and_webp_sheet(
 
 def test_cli_entrypoints_smoke() -> None:
     ver = subprocess.run([sys.executable, "-m", "unspool", "--version"], capture_output=True, text=True, check=True)
-    assert "0.7.0" in ver.stdout
+    assert "0.8.0" in ver.stdout
 
     doc = subprocess.run([sys.executable, "-m", "unspool", "doctor", "--json"], capture_output=True, text=True)
     payload = json.loads(doc.stdout)

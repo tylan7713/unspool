@@ -80,6 +80,16 @@ unspool zoom "<run_dir>" --shot 4 --clip mp4 --hero
 
 ### Tutorial Videos
 ```bash
+# Tutorial powerup: adaptive 24-frame budget + local OCR (code/slides/URLs) + SponsorBlock + pinned comments
+unspool "https://www.youtube.com/watch?v=..." --budget 24 --ocr --skip-sponsors --comments 15 --contact-sheet
+
+# Auto-crop black letterbox/pillarbox bars from cinema clips or screen recordings
+unspool "https://www.youtube.com/watch?v=..." --preset reference --autocrop
+
+# Multi-slide Instagram Carousel (mixed photos + videos) or local media folder
+unspool "https://www.instagram.com/p/..." --carousel --contact-sheet
+unspool ./my-storyboard-folder --contact-sheet --ocr
+
 # 1 fps with near-duplicate frame removal + upgraded contact sheets
 unspool "https://www.youtube.com/watch?v=..." --mode fps --fps 1 --dedup --contact-sheet
 
@@ -129,5 +139,6 @@ unspool update
   - **Motion Intensity:** Per-shot motion score & classification (`static`, `subtle`, `pan`, `high-motion`).
 - **Upgraded Contact Sheets (`--contact-sheet`):** Aspect-aware grids (`5x2` for vertical 9:16 Reels, `4x4` for 16:9), crisp anti-aliased `#NNNN MM:SS` badges, shot duration + motion + `BEAT` indicators, per-tile color swatches, optional WebP output, and a synchronized bottom audio-waveform + cut-marker strip.
 - **First-Class `unspool zoom`:** Fast-seek timestamps, `--shots`, dense `--range --fps` transition frames, or looping WebP/GIF/MP4 motion micro-clips directly inside `<run_dir>/zoom/` (or `hero_frames/` / `hero_clips/` with `--hero`).
+- **Tutorial & Platform Powerups (`--ocr`, `--autocrop`, SponsorBlock, Comments, Carousels):** Zero-install macOS Apple Vision OCR (with `tesseract` fallback) extracting on-screen text & URLs, `ffmpeg cropdetect` letterbox auto-cropping, `--skip-sponsors` / `--mark-sponsors`, pinned & top YouTube `--comments N`, and mixed photo + video Instagram Carousels (`--carousel`) or local folders.
 - **YouTube Intelligence & Smart Slicing:** Automatic chapters, Most-Replayed heatmap peaks, manual-over-auto subtitle priority, local `.srt`/`.vtt` sidecar support, and `yt-dlp --download-sections` slice downloads.
 - **Universal Agent Discovery & Safe Cleanup:** Auto-registers skills across Antigravity, Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode, and Copilot; `unspool doctor` checks Deno/JS runtimes and `yt-dlp` freshness.

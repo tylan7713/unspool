@@ -143,6 +143,38 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Drop near-identical consecutive frames using ffmpeg mpdecimate (great for slides & talking heads)",
     )
+    parser.add_argument(
+        "--ocr",
+        nargs="?",
+        const="auto",
+        default="off",
+        choices=("off", "auto", "vision", "tesseract"),
+        help="Extract on-screen text from frames (zero-install macOS Apple Vision or tesseract)",
+    )
+    parser.add_argument(
+        "--autocrop",
+        action="store_true",
+        help="Auto-detect and remove black letterboxing/pillarboxing bars via ffmpeg cropdetect",
+    )
+    parser.add_argument(
+        "--sponsorblock",
+        choices=("off", "mark", "remove"),
+        default="off",
+        help="YouTube SponsorBlock mode: 'mark' segments in metadata or 'remove' sponsors/promos",
+    )
+    parser.add_argument("--skip-sponsors", action="store_true", help="Shorthand for --sponsorblock remove")
+    parser.add_argument("--mark-sponsors", action="store_true", help="Shorthand for --sponsorblock mark")
+    parser.add_argument(
+        "--comments",
+        type=int,
+        default=0,
+        help="Fetch top & pinned YouTube comments (e.g. --comments 15) into video.md & summary.json",
+    )
+    parser.add_argument(
+        "--carousel",
+        action="store_true",
+        help="Download all slides of multi-item Instagram carousels / mixed photo+video posts",
+    )
     parser.add_argument("--max-frames", type=int, default=0, help="Optional frame cap (default: 0 = unlimited)")
     parser.add_argument(
         "--width",
@@ -279,6 +311,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 print(f"  - {name}: {path}")
         else:
             print("Optional local transcribers: none detected (audio.mp3 is still extracted for multimodal agents)")
+
+        ocr_backends = report.get("ocr_backends") or {}
+        if ocr_backends:
+            print("Optional local OCR backends (--ocr):")
+            for name, path in ocr_backends.items():
+                print(f"  - {name}: {path}")
+        else:
+            print("Optional local OCR backends: none detected (install tesseract for --ocr)")
     return 0 if report["ok"] else 2
 
 
@@ -448,6 +488,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
     resolved_contact_sheet = args.contact_sheet or (
         (args.preset == "reference" or resolved_mode == "smart") and not args.timestamps
     )
+    resolved_sponsorblock = (
+        "remove"
+        if args.skip_sponsors
+        else ("mark" if args.mark_sponsors else args.sponsorblock)
+    )
     common_kwargs = dict(
         out_dir=args.out_dir,
         preset=args.preset,
@@ -466,6 +511,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         end=args.end,
         timestamps=args.timestamps,
         dedup=args.dedup,
+        ocr=args.ocr,
+        autocrop=args.autocrop,
+        sponsorblock=resolved_sponsorblock,
+        comments=args.comments,
+        carousel=args.carousel,
         transcribe=args.transcribe,
         save_clip=args.save_clip,
         contact_sheet=resolved_contact_sheet,

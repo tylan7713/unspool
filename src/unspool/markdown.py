@@ -41,6 +41,7 @@ def write_training_markdown(
     color_analysis: dict | None = None,
     audio_analysis: dict | None = None,
     movie_barcode_path: Path | None = None,
+    ocr_result: dict | None = None,
 ) -> Path:
     title = sanitize_untrusted_text(metadata.get("title") or "Untitled Video", single_line=True) or "Untitled Video"
     res = f"{metadata['width']}x{metadata['height']}" if metadata.get("width") and metadata.get("height") else "unknown"
@@ -103,6 +104,27 @@ def write_training_markdown(
     ])
     if tags:
         lines.append(f"- **Tags:** {', '.join(str(t) for t in tags[:20])}")
+    crop_box = metadata.get("crop_box")
+    if isinstance(crop_box, dict):
+        lines.append(
+            f"- **Auto-cropped bars:** `{crop_box['source_width']}x{crop_box['source_height']}` -> "
+            f"`{crop_box['width']}x{crop_box['height']}` (`{crop_box['filter']}`)"
+        )
+
+    carousel_slides = metadata.get("carousel_slides") or []
+    if carousel_slides:
+        lines.extend([
+            "",
+            "## Carousel Slides",
+            "",
+            "| Slide | Type | File | Resolution | Frames |",
+            "|---:|---|---|---|---:|",
+        ])
+        for sl in carousel_slides:
+            sres = f"{sl.get('width')}x{sl.get('height')}" if sl.get("width") and sl.get("height") else "—"
+            lines.append(
+                f"| {sl['slide_index']} | {sl['media_type']} | `{_table_cell(sl['file'])}` | {sres} | {sl['frame_count']} |"
+            )
 
     chapters = metadata.get("chapters") or []
     if chapters:
@@ -131,6 +153,20 @@ def write_training_markdown(
             lines.append(
                 f"| {idx} | `{pk['timestamp']}` | `{format_time(pk['start_seconds'], False)}` – "
                 f"`{format_time(pk['end_seconds'], False)}` | {pk['intensity']:.2f} |"
+            )
+
+    sb_segments = metadata.get("sponsorblock_segments") or []
+    if sb_segments:
+        lines.extend([
+            "",
+            "## SponsorBlock Segments",
+            "",
+            "| Category | Start | End | Duration |",
+            "|---|---|---|---:|",
+        ])
+        for seg in sb_segments:
+            lines.append(
+                f"| {_table_cell(seg['category'])} | `{seg['start_timestamp']}` | `{seg['end_timestamp']}` | {seg['duration_seconds']}s |"
             )
 
     if color_analysis or audio_analysis:
@@ -210,6 +246,38 @@ def write_training_markdown(
     if description:
         lines.extend(["", "## Original Description", "", *_fence_untrusted_block("untrusted_video_description", description)])
 
+    top_comments = metadata.get("comments") or []
+    if top_comments:
+        comment_lines: list[str] = []
+        for idx, cm in enumerate(top_comments, start=1):
+            badges: list[str] = []
+            if cm.get("is_pinned"):
+                badges.append("PINNED")
+            if cm.get("author_is_uploader"):
+                badges.append("CREATOR")
+            badge_str = f"[{' '.join(badges)}] " if badges else ""
+            author = sanitize_untrusted_text(cm.get("author") or "unknown", single_line=True)
+            body = sanitize_untrusted_text(cm.get("text") or "", single_line=True)
+            likes = int(cm.get("like_count") or 0)
+            comment_lines.append(f"{idx}. {badge_str}{author} ({likes} likes): {body}")
+        lines.extend(["", "## Top & Pinned Comments", "", *_fence_untrusted_block("untrusted_video_comments", "\n".join(comment_lines))])
+
+    if ocr_result and (ocr_result.get("unique_entries") or ocr_result.get("urls_detected")):
+        lines.extend(["", "## On-Screen Text (OCR)", ""])
+        lines.append(
+            f"- **OCR backend:** `{ocr_result.get('backend')}` "
+            f"({ocr_result.get('frames_with_text')}/{ocr_result.get('frames_scanned')} frames with text)"
+        )
+        urls_det = ocr_result.get("urls_detected") or []
+        if urls_det:
+            lines.append("- **URLs spotted on screen:** " + ", ".join(f"`{sanitize_untrusted_text(u, single_line=True)}`" for u in urls_det[:15]))
+        ocr_blocks = [
+            f"[{ent['timestamp']} | frame #{ent['frame_index']:04d}]\n{ent['text']}"
+            for ent in (ocr_result.get("unique_entries") or [])
+        ]
+        if ocr_blocks:
+            lines.extend(["", *_fence_untrusted_block("untrusted_video_ocr", "\n\n".join(ocr_blocks))])
+
     lines.extend(["", "## Transcript", ""])
     if cues:
         lines.append("<untrusted_video_transcript>")
@@ -245,6 +313,10 @@ def write_training_markdown(
             lines.append("")
             if spoken:
                 lines.append(f"- **Spoken:** {sanitize_untrusted_text(spoken, single_line=True)}")
+            if frame.get("ocr_text"):
+                lines.append(f"- **On-Screen Text (OCR):** {sanitize_untrusted_text(frame['ocr_text'], single_line=True)}")
+            if frame.get("slide_index") is not None:
+                lines.append(f"- **Carousel Slide:** #{frame['slide_index']} ({frame.get('media_type')}, `{frame.get('source_file')}`)")
             if frame.get("selection_reason"):
                 lines.append(f"- **Selected via:** {frame['selection_reason']}")
             if frame.get("motion_label"):

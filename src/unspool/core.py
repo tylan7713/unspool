@@ -24,6 +24,7 @@ from .clean import clean_runs
 from .compare import compare_runs
 from .doctor import check_dependencies, detect_transcribers
 from .extract import (
+    extract_carousel_items,
     extract_clean_scene_frames,
     extract_frames,
     extract_smart_budget_frames,
@@ -31,13 +32,19 @@ from .extract import (
 )
 from .markdown import write_training_markdown
 from .media import (
+    IMAGE_EXTS,
+    VIDEO_EXTS,
     UnspoolError,
+    detect_crop_box,
+    download_media,
     download_video,
     ensure_path,
     expand_playlist,
     extract_audio,
     extract_chapters,
     extract_heatmap_peaks,
+    extract_sponsorblock_segments,
+    extract_top_comments,
     format_bytes,
     format_time,
     get_version,
@@ -54,6 +61,7 @@ from .media import (
     trim_clip,
     yaml_escape,
 )
+from .ocr import detect_ocr_backends, run_ocr_on_frames
 from .sheets import build_contact_sheets, choose_sheet_grid
 from .transcript import (
     align_spoken_text,
@@ -85,6 +93,11 @@ def run_extract(
     end: float | None = None,
     timestamps: list[float] | None = None,
     dedup: bool = False,
+    ocr: str = "off",
+    autocrop: bool = False,
+    sponsorblock: str = "off",
+    comments: int = 0,
+    carousel: bool = False,
     transcribe: str = "off",
     save_clip: bool = False,
     contact_sheet: bool = False,
@@ -110,6 +123,12 @@ def run_extract(
         raise UnspoolError("--shot-frame must be 'sharpest', 'midpoint', or 'cut'.")
     if budget < 0:
         raise UnspoolError("--budget must be >= 0.")
+    if sponsorblock not in ("off", "mark", "remove"):
+        raise UnspoolError("--sponsorblock must be 'off', 'mark', or 'remove'.")
+    if ocr not in ("off", "auto", "vision", "tesseract"):
+        raise UnspoolError("--ocr must be 'off', 'auto', 'vision', or 'tesseract'.")
+    if comments < 0:
+        raise UnspoolError("--comments must be >= 0.")
     if start is not None and end is not None and end <= start:
         raise UnspoolError("--end must be greater than --start.")
 
@@ -121,10 +140,13 @@ def run_extract(
 
     info: dict = {}
     was_sliced = False
+    is_carousel = False
+    carousel_items: list[Path] = []
+    video_path: Path | None = None
     try:
         if is_url(source):
             yt_dlp = require_binary("yt-dlp")
-            video_path, info, was_sliced = download_video(
+            dl = download_media(
                 yt_dlp,
                 source,
                 run_dir,
@@ -136,16 +158,135 @@ def run_extract(
                 cookies_from_browser,
                 start=start,
                 end=end,
+                sponsorblock=sponsorblock,
+                comments=comments,
+                carousel=carousel,
             )
+            video_path = dl["video_path"]
+            info = dl["info"]
+            was_sliced = dl["was_sliced"]
+            is_carousel = dl["carousel"]
+            carousel_items = dl["carousel_items"]
         else:
-            video_path = Path(source).expanduser().resolve()
-            if not video_path.is_file():
-                raise UnspoolError(f"Local file not found: {video_path}")
+            local_src = Path(source).expanduser().resolve()
+            if local_src.is_dir():
+                carousel_items = sorted(
+                    p for p in local_src.iterdir()
+                    if p.is_file() and p.suffix.lower() in (VIDEO_EXTS | IMAGE_EXTS)
+                )
+                if not carousel_items:
+                    raise UnspoolError(f"No video or image files found in directory: {local_src}")
+                is_carousel = True
+                video_path = next((p for p in carousel_items if p.suffix.lower() in VIDEO_EXTS), None)
+            elif local_src.is_file():
+                video_path = local_src
+            else:
+                raise UnspoolError(f"Local file or directory not found: {local_src}")
     except Exception:
         if run_dir.exists() and not any(run_dir.iterdir()):
             run_dir.rmdir()
         raise
 
+    chapters = extract_chapters(info)
+    heatmap_peaks = extract_heatmap_peaks(info)
+    sponsorblock_segments = extract_sponsorblock_segments(info)
+    top_comments = extract_top_comments(info, limit=comments or 20) if info.get("comments") else []
+
+    if is_carousel:
+        frames, carousel_slides = (
+            ([], [])
+            if no_frames
+            else extract_carousel_items(
+                ffmpeg,
+                ffprobe,
+                carousel_items,
+                run_dir / "frames",
+                width=width,
+                mode=mode,
+                fps=fps,
+                scene_threshold=scene_threshold,
+                ffmpeg_threads=ffmpeg_threads,
+            )
+        )
+        ocr_result = run_ocr_on_frames(frames, backend=ocr) if (ocr != "off" and frames) else None
+        first_w = next((s.get("width") for s in carousel_slides if s.get("width")), None)
+        first_h = next((s.get("height") for s in carousel_slides if s.get("height")), None)
+        contact_sheets: list[dict] = []
+        if contact_sheet and frames:
+            cols, rows = choose_sheet_grid(first_w, first_h, explicit_grid=sheet_grid)
+            contact_sheets = build_contact_sheets(
+                frames,
+                run_dir / "contact_sheets",
+                cols=cols,
+                rows=rows,
+                tile_width=tile_width,
+                sheet_format=sheet_format,
+                audio_analysis=None,
+            )
+        total_dur = round(sum(float(s.get("duration_seconds") or 1.0) for s in carousel_slides), 2)
+        metadata = {
+            "title": info.get("title") or Path(source).name,
+            "uploader": info.get("uploader") or info.get("channel"),
+            "platform": info.get("extractor_key") or info.get("extractor") or "local",
+            "upload_date": info.get("upload_date"),
+            "url": info.get("webpage_url") or source,
+            "tags": info.get("tags") or [],
+            "chapters": chapters,
+            "heatmap_peaks": heatmap_peaks,
+            "sponsorblock_segments": sponsorblock_segments,
+            "comments": top_comments,
+            "carousel_slides": carousel_slides,
+            "description": (info.get("description") or "")[:3000],
+            "duration": total_dur,
+            "width": first_w,
+            "height": first_h,
+            "source_fps": None,
+        }
+        markdown_path = write_training_markdown(
+            run_dir / "video.md",
+            metadata,
+            [],
+            frames,
+            contact_sheets,
+            None,
+            "carousel",
+            preset=preset,
+            ocr_result=ocr_result,
+        )
+        summary = {
+            "ok": True,
+            "preset": preset,
+            "source": source,
+            "run_dir": str(run_dir),
+            "markdown_path": str(markdown_path),
+            "video_path": str(video_path) if video_path else None,
+            "video_time_origin": 0.0,
+            "carousel": True,
+            "slide_count": len(carousel_slides),
+            "clip_path": None,
+            "audio_path": None,
+            "transcript_path": None,
+            "transcript_source": None,
+            "transcription_note": None,
+            "frames_dir": str(run_dir / "frames") if frames else None,
+            "movie_barcode_path": None,
+            "contact_sheets": contact_sheets,
+            "extraction_mode": "carousel",
+            "shot_frame": None,
+            "crop_box": None,
+            "dedup": False,
+            "frame_count": len(frames),
+            "chapter_count": len(chapters),
+            "pacing": None,
+            "telemetry": None,
+            "ocr": ocr_result,
+            "metadata": metadata,
+        }
+        summary_path = run_dir / "summary.json"
+        summary_path.write_text(json.dumps({**summary, "frames": frames}, indent=2) + "\n", encoding="utf-8")
+        return {**summary, "summary_path": str(summary_path)}
+
+    assert video_path is not None  # noqa: S101
     probe = probe_video(ffprobe, video_path)
     if was_sliced:
         local_start: float | None = None
@@ -168,6 +309,25 @@ def run_extract(
         if (end is not None and not was_sliced)
         else probe["duration"] if was_sliced else max(0.0, probe["duration"] - (start or 0.0))
     )
+
+    crop_box: dict | None = None
+    crop_filter: str | None = None
+    if autocrop and probe.get("width") and probe.get("height"):
+        crop_box = detect_crop_box(
+            ffmpeg,
+            video_path,
+            int(probe["width"]),
+            int(probe["height"]),
+            float(probe.get("duration") or 0.0),
+            local_start=local_start,
+            local_end=local_end,
+            ffmpeg_threads=ffmpeg_threads,
+        )
+        if crop_box:
+            crop_filter = crop_box["filter"]
+
+    eff_width = crop_box["width"] if crop_box else probe.get("width")
+    eff_height = crop_box["height"] if crop_box else probe.get("height")
 
     clip_path: Path | None = None
     if save_clip and (start is not None or end is not None):
@@ -196,9 +356,6 @@ def run_extract(
             cues = write_transcript(raw_cues, transcript_path, start, end)
             transcript_source = used_backend
 
-    chapters = extract_chapters(info)
-    heatmap_peaks = extract_heatmap_peaks(info)
-
     effective_mode = "timestamps" if timestamps else ("smart" if (budget > 0 or mode == "smart") else mode)
 
     # Single fast low-res RGB stream sample for smart budgeting, clean-shot sharpness, motion, color, & movie barcode
@@ -209,16 +366,17 @@ def run_extract(
     )
     sample_timestamps = np.empty(0, dtype=np.float64)
     sample_frames = np.empty((0, 0, 0, 3), dtype=np.uint8)
-    if need_stream_sample and probe.get("width") and probe.get("height"):
+    if need_stream_sample and eff_width and eff_height:
         sample_timestamps, sample_frames = sample_video_stream(
             ffmpeg,
             video_path,
-            int(probe["width"]),
-            int(probe["height"]),
+            int(eff_width),
+            int(eff_height),
             float(probe.get("duration") or 0.0),
             local_start=local_start,
             local_end=local_end,
             abs_origin=abs_origin,
+            crop_filter=crop_filter,
             ffmpeg_threads=ffmpeg_threads,
         )
 
@@ -231,6 +389,7 @@ def run_extract(
                 run_dir / "frames",
                 timestamps,
                 width=width,
+                crop_filter=crop_filter,
                 ffmpeg_threads=ffmpeg_threads,
                 local_offset=local_offset,
             )
@@ -250,6 +409,8 @@ def run_extract(
                 sample_frames=sample_frames,
                 chapters=chapters,
                 heatmap_peaks=heatmap_peaks,
+                sponsor_segments=sponsorblock_segments,
+                crop_filter=crop_filter,
                 ffmpeg_threads=ffmpeg_threads,
             )
         elif mode == "scene" and (shot_frame != "cut" or telemetry_enabled) and not dedup:
@@ -268,6 +429,7 @@ def run_extract(
                 local_offset=local_offset,
                 sample_timestamps=sample_timestamps,
                 sample_frames=sample_frames,
+                crop_filter=crop_filter,
                 ffmpeg_threads=ffmpeg_threads,
             )
         else:
@@ -284,9 +446,12 @@ def run_extract(
                 max_frames,
                 width,
                 dedup=dedup,
+                crop_filter=crop_filter,
                 ffmpeg_threads=ffmpeg_threads,
                 abs_origin=abs_origin,
             )
+
+    ocr_result = run_ocr_on_frames(frames, backend=ocr) if (ocr != "off" and frames) else None
 
     # Creative Telemetry: Color palette + grade + movie_barcode.jpg + audio energy/BPM/beat-sync
     color_analysis: dict | None = None
@@ -337,7 +502,7 @@ def run_extract(
 
     contact_sheets: list[dict] = []
     if contact_sheet and frames:
-        cols, rows = choose_sheet_grid(probe.get("width"), probe.get("height"), explicit_grid=sheet_grid)
+        cols, rows = choose_sheet_grid(eff_width, eff_height, explicit_grid=sheet_grid)
         contact_sheets = build_contact_sheets(
             frames,
             run_dir / "contact_sheets",
@@ -357,6 +522,9 @@ def run_extract(
         "tags": info.get("tags") or [],
         "chapters": chapters,
         "heatmap_peaks": heatmap_peaks,
+        "sponsorblock_segments": sponsorblock_segments,
+        "comments": top_comments,
+        "crop_box": crop_box,
         "description": (info.get("description") or "")[:3000],
         **probe,
         "duration": round(orig_duration, 2),
@@ -375,6 +543,7 @@ def run_extract(
         color_analysis=color_analysis,
         audio_analysis=audio_analysis,
         movie_barcode_path=movie_barcode_path,
+        ocr_result=ocr_result,
     )
 
     audio_summary_compact = (
@@ -417,11 +586,13 @@ def run_extract(
         "contact_sheets": contact_sheets,
         "extraction_mode": effective_mode,
         "shot_frame": shot_frame if effective_mode == "scene" else None,
+        "crop_box": crop_box,
         "dedup": dedup,
         "frame_count": len(frames),
         "chapter_count": len(chapters),
         "pacing": {k: v for k, v in pacing.items() if k != "shots"} if pacing else None,
         "telemetry": telemetry_stdout,
+        "ocr": ocr_result,
         "metadata": metadata,
     }
 
@@ -501,18 +672,24 @@ __all__ = [
     "compute_grade_tokens",
     "compute_pacing_stats",
     "default_smart_budget",
+    "detect_crop_box",
+    "detect_ocr_backends",
     "detect_transcribers",
+    "download_media",
     "download_video",
     "ensure_path",
     "expand_playlist",
     "extract_audio",
+    "extract_carousel_items",
     "extract_chapters",
     "extract_clean_scene_frames",
     "extract_frames",
     "extract_heatmap_peaks",
     "extract_palette_from_rgb",
     "extract_smart_budget_frames",
+    "extract_sponsorblock_segments",
     "extract_timestamps",
+    "extract_top_comments",
     "format_bytes",
     "format_time",
     "get_version",
@@ -531,6 +708,7 @@ __all__ = [
     "run_batch",
     "run_cmd",
     "run_extract",
+    "run_ocr_on_frames",
     "run_zoom",
     "sample_video_stream",
     "select_best_subtitle",
