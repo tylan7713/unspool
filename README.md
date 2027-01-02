@@ -48,7 +48,7 @@ unspool init-agent --mcp-json --mcp-out-dir ~/unspool-runs
 unspool mcp --out-dir ./unspool-runs
 ```
 
-Exposed MCP tools: `inspect_video`, `unspool_video` (with `budget=N`), `get_contact_sheet`, `zoom_video`, `extract_clip`, `get_telemetry`, `compare_runs`, and `clean_run`.
+Exposed MCP tools: `inspect_video`, `unspool_video` (with `budget=N`, `ocr`, `autocrop`, `use_cache`), `get_contact_sheet`, `zoom_video`, `extract_clip`, `get_telemetry`, `compare_runs`, `list_runs`, `search_library`, and `clean_run`.
 
 ### Reference / Inspiration Videos (Creative Telemetry & Craft Specs)
 ```bash
@@ -111,6 +111,20 @@ unspool --from-file links.txt --jobs 4 --mode fps --fps 1 --dedup --contact-shee
 unspool "https://www.youtube.com/playlist?list=..." --playlist --jobs 3 --mode keyframes
 ```
 
+### Searchable Video Library & Smart URL Cache
+Every run is automatically indexed into a zero-dependency SQLite FTS5 library (`~/.local/share/unspool/library.db`) — and stays searchable even after `unspool clean` wipes raw media. Re-running the same YouTube/Instagram URL reuses cached `video.mp4` instantaneously (pass `--no-cache` to force redownload):
+
+```bash
+# Browse recent runs
+unspool list --preset reference --has-notes
+
+# Full-text FTS5 + telemetry + perceptual HEX color search across your entire archive
+unspool search "whip pan" --min-cpm 25 --min-bpm 110 --color "#C81D25"
+
+# Index existing directories (including newly written training.md / reference.md) & prune deleted runs
+unspool index --all --out-dir ./unspool-runs --prune
+```
+
 ### Clean Up, Agent Skills & Update
 ```bash
 # Delete raw .mp4, audio.mp3, frames/, zoom/, and contact_sheets/ while protecting
@@ -139,6 +153,7 @@ unspool update
   - **Motion Intensity:** Per-shot motion score & classification (`static`, `subtle`, `pan`, `high-motion`).
 - **Upgraded Contact Sheets (`--contact-sheet`):** Aspect-aware grids (`5x2` for vertical 9:16 Reels, `4x4` for 16:9), crisp anti-aliased `#NNNN MM:SS` badges, shot duration + motion + `BEAT` indicators, per-tile color swatches, optional WebP output, and a synchronized bottom audio-waveform + cut-marker strip.
 - **First-Class `unspool zoom`:** Fast-seek timestamps, `--shots`, dense `--range --fps` transition frames, or looping WebP/GIF/MP4 motion micro-clips directly inside `<run_dir>/zoom/` (or `hero_frames/` / `hero_clips/` with `--hero`).
+- **Persistent Video Library & Smart URL Cache (`unspool list` / `search` / `index`):** Zero-dep SQLite FTS5 archive indexing metadata, transcripts, OCR, comments, `training.md`, `reference.md`, pacing/BPM metrics, and perceptual HEX color search — plus instant download caching by canonical `(platform, video_id)`.
 - **Tutorial & Platform Powerups (`--ocr`, `--autocrop`, SponsorBlock, Comments, Carousels):** Zero-install macOS Apple Vision OCR (with `tesseract` fallback) extracting on-screen text & URLs, `ffmpeg cropdetect` letterbox auto-cropping, `--skip-sponsors` / `--mark-sponsors`, pinned & top YouTube `--comments N`, and mixed photo + video Instagram Carousels (`--carousel`) or local folders.
 - **YouTube Intelligence & Smart Slicing:** Automatic chapters, Most-Replayed heatmap peaks, manual-over-auto subtitle priority, local `.srt`/`.vtt` sidecar support, and `yt-dlp --download-sections` slice downloads.
 - **Universal Agent Discovery & Safe Cleanup:** Auto-registers skills across Antigravity, Claude Code, Codex, Cursor, Gemini CLI, Windsurf, OpenCode, and Copilot; `unspool doctor` checks Deno/JS runtimes and `yt-dlp` freshness.

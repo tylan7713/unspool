@@ -20,11 +20,12 @@ from .clean import clean_runs
 from .compare import compare_runs
 from .core import run_batch, run_extract
 from .doctor import check_dependencies
-from .media import UnspoolError, expand_playlist, inspect_video, is_url, parse_time
+from .library import index_directory, index_run, list_library, prune_missing_runs, search_library
+from .media import UnspoolError, expand_playlist, format_time, inspect_video, is_url, parse_time
 from .updater import maybe_print_update_notice, run_update
 from .zoom import parse_shot_list, parse_time_range, run_zoom
 
-SUBCOMMANDS = {"extract", "inspect", "zoom", "compare", "mcp", "clean", "update", "doctor", "init-agent", "prompt"}
+SUBCOMMANDS = {"extract", "inspect", "zoom", "compare", "list", "search", "index", "mcp", "clean", "update", "doctor", "init-agent", "prompt"}
 
 
 def _time_arg(value: str) -> float:
@@ -174,6 +175,17 @@ def add_extract_args(parser: argparse.ArgumentParser) -> None:
         "--carousel",
         action="store_true",
         help="Download all slides of multi-item Instagram carousels / mixed photo+video posts",
+    )
+    parser.add_argument(
+        "--cache",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Reuse previously downloaded cached video for the same URL when available (use --no-cache to force redownload)",
+    )
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="Optional custom SQLite library DB path (default: ~/.local/share/unspool/library.db)",
     )
     parser.add_argument("--max-frames", type=int, default=0, help="Optional frame cap (default: 0 = unlimited)")
     parser.add_argument(
@@ -425,6 +437,106 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_library_rows(items: list[dict]) -> None:
+    if not items:
+        print("No matching runs found in library.")
+        return
+    for idx, r in enumerate(items, start=1):
+        dur = format_time(float(r["duration_seconds"]), include_ms=False) if r.get("duration_seconds") else "—"
+        bits = [r.get("preset") or "tutorial", r.get("platform") or "local", dur]
+        if r.get("cuts_per_minute") is not None:
+            bits.append(f"{r['cuts_per_minute']} cpm")
+        if r.get("estimated_bpm") is not None:
+            bits.append(f"{r['estimated_bpm']:.0f} BPM")
+        if r.get("beat_alignment_pct") is not None:
+            bits.append(f"{r['beat_alignment_pct']:.0f}% beat")
+        notes: list[str] = []
+        if r.get("has_training_md"):
+            notes.append("training.md")
+        if r.get("has_reference_md"):
+            notes.append("reference.md")
+        if notes:
+            bits.append("+".join(notes))
+        colors = " ".join((r.get("dominant_colors") or [])[:3])
+        if colors:
+            bits.append(colors)
+        print(f"{idx:2d}. {r['title']}  ({' | '.join(bits)})")
+        print(f"    {r['run_dir']}")
+        if r.get("match_snippet"):
+            print(f"    match: {r['match_snippet']}")
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if args.db else None
+    if args.sync_dir:
+        index_directory(Path(args.sync_dir), db_path=db_path)
+    result = list_library(
+        db_path=db_path,
+        preset=args.preset,
+        platform=args.platform,
+        has_notes=args.has_notes,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        _print_library_rows(result["results"])
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if args.db else None
+    if args.sync_dir:
+        index_directory(Path(args.sync_dir), db_path=db_path)
+    try:
+        result = search_library(
+            query=args.query,
+            db_path=db_path,
+            preset=args.preset,
+            platform=args.platform,
+            min_cpm=args.min_cpm,
+            max_cpm=args.max_cpm,
+            min_bpm=args.min_bpm,
+            max_bpm=args.max_bpm,
+            min_beat_sync=args.min_beat_sync,
+            motion=args.motion,
+            color_hex=args.color,
+            has_notes=args.has_notes,
+            limit=args.limit,
+        )
+    except UnspoolError as exc:
+        sys.exit(f"Error: {exc}")
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        _print_library_rows(result["results"])
+    return 0
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if args.db else None
+    indexed: list[str] = []
+    for target in args.targets or []:
+        res = index_run(Path(target), db_path=db_path)
+        if res is not None:
+            indexed.append(res["run_dir"])
+    if args.all or not args.targets:
+        dir_res = index_directory(Path(args.out_dir), db_path=db_path, prune=False)
+        indexed.extend(d for d in dir_res["indexed"] if d not in indexed)
+    pruned = prune_missing_runs(db_path=db_path) if args.prune else 0
+    payload = {
+        "ok": True,
+        "indexed_count": len(indexed),
+        "pruned_count": pruned,
+        "indexed": indexed,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Indexed {len(indexed)} run(s) (pruned {pruned} missing).")
+    return 0
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     from .mcp_server import run_mcp_server
 
@@ -516,6 +628,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         sponsorblock=resolved_sponsorblock,
         comments=args.comments,
         carousel=args.carousel,
+        use_cache=args.cache,
+        library_db=args.db,
         transcribe=args.transcribe,
         save_clip=args.save_clip,
         contact_sheet=resolved_contact_sheet,
@@ -561,6 +675,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  unspool \"https://www.youtube.com/watch?v=...\" --budget 24 --contact-sheet\n"
             "  unspool \"<url1>\" \"<url2>\" \"<url3>\" --jobs 3 --preset reference --compare\n"
             "  unspool compare --all --out-dir ./unspool-runs\n"
+            "  unspool list --preset reference\n"
+            "  unspool search \"whip pan\" --min-cpm 25 --color \"#C81D25\"\n"
             "  unspool zoom \"<run_dir>\" --timestamps 0:12,0:34.5\n"
             "  unspool zoom \"<run_dir>\" --range 0:04-0:07 --clip webp --hero\n"
             "  unspool mcp --out-dir ./unspool-runs\n"
@@ -636,6 +752,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_compare.add_argument("--no-board", action="store_true", help="Skip generating comparison_board.jpg")
     p_compare.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     p_compare.set_defaults(func=cmd_compare)
+
+    p_list = sub.add_parser("list", help="List recently indexed unspool runs from the SQLite video library")
+    p_list.add_argument("--preset", choices=("tutorial", "reference"), default=None, help="Filter by workflow preset")
+    p_list.add_argument("--platform", default=None, help="Filter by platform (e.g. YouTube, Instagram, local)")
+    p_list.add_argument("--has-notes", action="store_true", help="Only show runs with finished training.md or reference.md")
+    p_list.add_argument("--limit", type=int, default=20, help="Max results to return (default: 20)")
+    p_list.add_argument("--sync-dir", default=None, help="Optionally index/sync a runs directory before listing")
+    p_list.add_argument("--db", default=None, help="Custom SQLite library DB path")
+    p_list.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    p_search = sub.add_parser(
+        "search",
+        help="Full-text FTS5 + telemetry + perceptual HEX color search across your unspooled video archive",
+    )
+    p_search.add_argument("query", nargs="?", default=None, help="Full-text search query (title, transcript, OCR, chapters, comments, training.md, reference.md)")
+    p_search.add_argument("--preset", choices=("tutorial", "reference"), default=None, help="Filter by workflow preset")
+    p_search.add_argument("--platform", default=None, help="Filter by platform (e.g. YouTube, Instagram, local)")
+    p_search.add_argument("--min-cpm", type=float, default=None, help="Minimum cuts per minute")
+    p_search.add_argument("--max-cpm", type=float, default=None, help="Maximum cuts per minute")
+    p_search.add_argument("--min-bpm", type=float, default=None, help="Minimum estimated music BPM")
+    p_search.add_argument("--max-bpm", type=float, default=None, help="Maximum estimated music BPM")
+    p_search.add_argument("--min-beat-sync", type=float, default=None, help="Minimum cut-to-beat alignment %% (0..100)")
+    p_search.add_argument("--motion", choices=("static", "subtle", "pan", "high-motion"), default=None, help="Filter by dominant motion style")
+    p_search.add_argument("--color", default=None, help="Find videos matching a target HEX swatch color (e.g. #C81D25)")
+    p_search.add_argument("--has-notes", action="store_true", help="Only return runs with finished training.md or reference.md")
+    p_search.add_argument("--limit", type=int, default=20, help="Max results to return (default: 20)")
+    p_search.add_argument("--sync-dir", default=None, help="Optionally index/sync a runs directory before searching")
+    p_search.add_argument("--db", default=None, help="Custom SQLite library DB path")
+    p_search.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_search.set_defaults(func=cmd_search)
+
+    p_index = sub.add_parser("index", help="Index or refresh run directories (and newly written training.md/reference.md) in the SQLite library")
+    p_index.add_argument("targets", nargs="*", help="Specific run directories to index")
+    p_index.add_argument("--all", action="store_true", help="Index all run directories inside --out-dir")
+    p_index.add_argument("--out-dir", default="./unspool-runs", help="Base runs directory (default: ./unspool-runs)")
+    p_index.add_argument("--prune", action="store_true", help="Remove library entries whose run directories no longer exist")
+    p_index.add_argument("--db", default=None, help="Custom SQLite library DB path")
+    p_index.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_index.set_defaults(func=cmd_index)
 
     p_clean = sub.add_parser(
         "clean",

@@ -78,7 +78,12 @@ def _path_size(path: Path) -> int:
     return total
 
 
-def clean_runs(targets: list[Path], dry_run: bool = False, force: bool = False) -> dict:
+def clean_runs(
+    targets: list[Path],
+    dry_run: bool = False,
+    force: bool = False,
+    db_path: Path | None = None,
+) -> dict:
     """Remove raw video, audio, frames, zoom scratch, contact sheets, and scaffold files
     while protecting finished Markdown (`training.md`, `reference.md`, custom notes),
     `hero_frames/`, `hero_clips/`, and `movie_barcode.jpg`.
@@ -140,6 +145,13 @@ def clean_runs(targets: list[Path], dry_run: bool = False, force: bool = False) 
                         entry.unlink(missing_ok=True)
             else:
                 preserved.append(str(entry))
+
+        if not dry_run:
+            # Refresh library index so cleaned runs stay searchable via notes/telemetry without stale video_path
+            with contextlib.suppress(Exception):
+                from .library import index_run
+
+                index_run(resolved, db_path=db_path)
 
     return {
         "ok": True,

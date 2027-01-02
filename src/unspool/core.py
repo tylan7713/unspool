@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -30,6 +32,15 @@ from .extract import (
     extract_smart_budget_frames,
     extract_timestamps,
 )
+from .library import (
+    canonical_source_key,
+    index_directory,
+    index_run,
+    list_library,
+    lookup_cached_media,
+    materialize_cached_media,
+    search_library,
+)
 from .markdown import write_training_markdown
 from .media import (
     IMAGE_EXTS,
@@ -50,6 +61,7 @@ from .media import (
     get_version,
     inspect_video,
     install_hints,
+    is_instagram_post_url,
     is_safe_public_url,
     is_url,
     make_run_dir,
@@ -98,6 +110,8 @@ def run_extract(
     sponsorblock: str = "off",
     comments: int = 0,
     carousel: bool = False,
+    use_cache: bool = True,
+    library_db: str | Path | None = None,
     transcribe: str = "off",
     save_clip: bool = False,
     contact_sheet: bool = False,
@@ -143,30 +157,49 @@ def run_extract(
     is_carousel = False
     carousel_items: list[Path] = []
     video_path: Path | None = None
+    cache_hit = False
+    cached_from: str | None = None
+    db_path_resolved = Path(library_db).expanduser().resolve() if library_db else None
     try:
         if is_url(source):
-            yt_dlp = require_binary("yt-dlp")
-            dl = download_media(
-                yt_dlp,
-                source,
-                run_dir,
-                sub_langs,
-                max_height,
-                video_only,
-                concurrent_fragments,
-                cookies,
-                cookies_from_browser,
-                start=start,
-                end=end,
-                sponsorblock=sponsorblock,
-                comments=comments,
-                carousel=carousel,
+            can_use_cache = (
+                use_cache
+                and not carousel
+                and not is_instagram_post_url(source)
+                and sponsorblock != "remove"
             )
-            video_path = dl["video_path"]
-            info = dl["info"]
-            was_sliced = dl["was_sliced"]
-            is_carousel = dl["carousel"]
-            carousel_items = dl["carousel_items"]
+            cached = (
+                lookup_cached_media(source, db_path=db_path_resolved, require_comments=comments > 0)
+                if can_use_cache
+                else None
+            )
+            if cached is not None:
+                video_path, info = materialize_cached_media(cached, run_dir)
+                cache_hit = True
+                cached_from = str(cached["cached_run_dir"])
+            else:
+                yt_dlp = require_binary("yt-dlp")
+                dl = download_media(
+                    yt_dlp,
+                    source,
+                    run_dir,
+                    sub_langs,
+                    max_height,
+                    video_only,
+                    concurrent_fragments,
+                    cookies,
+                    cookies_from_browser,
+                    start=start,
+                    end=end,
+                    sponsorblock=sponsorblock,
+                    comments=comments,
+                    carousel=carousel,
+                )
+                video_path = dl["video_path"]
+                info = dl["info"]
+                was_sliced = dl["was_sliced"]
+                is_carousel = dl["carousel"]
+                carousel_items = dl["carousel_items"]
         else:
             local_src = Path(source).expanduser().resolve()
             if local_src.is_dir():
@@ -284,6 +317,8 @@ def run_extract(
         }
         summary_path = run_dir / "summary.json"
         summary_path.write_text(json.dumps({**summary, "frames": frames}, indent=2) + "\n", encoding="utf-8")
+        with contextlib.suppress(OSError, sqlite3.Error):
+            index_run(run_dir, db_path=db_path_resolved)
         return {**summary, "summary_path": str(summary_path)}
 
     assert video_path is not None  # noqa: S101
@@ -576,6 +611,9 @@ def run_extract(
         "markdown_path": str(markdown_path),
         "video_path": str(video_path),
         "video_time_origin": round(local_offset, 3),
+        "was_sliced": was_sliced,
+        "cache_hit": cache_hit,
+        "cached_from": cached_from,
         "clip_path": str(clip_path) if clip_path else None,
         "audio_path": str(audio_path) if audio_path else None,
         "transcript_path": str(transcript_path) if transcript_path else None,
@@ -605,6 +643,8 @@ def run_extract(
         + "\n",
         encoding="utf-8",
     )
+    with contextlib.suppress(OSError, sqlite3.Error):
+        index_run(run_dir, db_path=db_path_resolved)
     return {**summary, "summary_path": str(summary_path)}
 
 
@@ -665,6 +705,7 @@ __all__ = [
     "align_spoken_text",
     "analyze_audio_and_beats",
     "build_contact_sheets",
+    "canonical_source_key",
     "check_dependencies",
     "choose_sheet_grid",
     "clean_runs",
@@ -693,11 +734,16 @@ __all__ = [
     "format_bytes",
     "format_time",
     "get_version",
+    "index_directory",
+    "index_run",
     "inspect_video",
     "install_hints",
     "is_safe_public_url",
     "is_url",
+    "list_library",
+    "lookup_cached_media",
     "make_run_dir",
+    "materialize_cached_media",
     "parse_frame_rate",
     "parse_subtitle_cues",
     "parse_time",
@@ -711,6 +757,7 @@ __all__ = [
     "run_ocr_on_frames",
     "run_zoom",
     "sample_video_stream",
+    "search_library",
     "select_best_subtitle",
     "select_budgeted_shots",
     "transcribe_audio_local",

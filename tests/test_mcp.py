@@ -210,6 +210,8 @@ def test_mcp_stdio_wire_protocol_end_to_end(
                     "extract_clip",
                     "get_telemetry",
                     "compare_runs",
+                    "list_runs",
+                    "search_library",
                     "clean_run",
                 }.issubset(tool_names)
 

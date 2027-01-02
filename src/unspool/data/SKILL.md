@@ -12,7 +12,7 @@ description: >-
   videos).
 license: MIT
 metadata:
-  version: "0.8.0"
+  version: "0.9.0"
 ---
 
 # unspool
@@ -92,6 +92,13 @@ Choose the workflow from the user's intent:
   # Or compare existing runs later
   unspool compare --all --out-dir ./unspool-runs --preset reference
   ```
+- **Search your persistent video library (`unspool list` / `unspool search` / `unspool index`):**
+  ```bash
+  # Recall past tutorials, reference notes, transcripts, OCR, BPM/pacing & HEX colors
+  unspool list --preset reference
+  unspool search "whip pan" --min-cpm 25 --color "#C81D25"
+  unspool index --all --out-dir ./unspool-runs --prune
+  ```
 - **Multiple videos in parallel:**
   ```bash
   unspool "<url1>" "<url2>" "<url3>" --jobs 3 --preset reference
@@ -101,6 +108,7 @@ Choose the workflow from the user's intent:
 Helpful flags:
 - `--budget N` / `--mode smart` — Adaptive token-budget sampling (anchors hook, chapters, YouTube heatmap peaks, top visual transitions, and gap fills into `<= N` sharp frames).
 - `--compare` — Auto-generate side-by-side `comparison.md` + visual `comparison_board.jpg` after a multi-video batch.
+- `--cache` / `--no-cache` — Automatically reuse previously downloaded cached video for the same canonical YouTube/Instagram URL (default: on; pass `--no-cache` to force redownload).
 - `--max-height 720` (default short-edge cap: `1280x720` landscape or `720x1280` vertical Reels; `0` for original 4K).
 - `--start` / `--end` — Slice-download just that time window on remote URLs when supported (`yt-dlp --download-sections`).
 - `--shot-frame sharpest|midpoint|cut` — Control which frame represents each detected shot in `scene` mode (default: `sharpest`).
